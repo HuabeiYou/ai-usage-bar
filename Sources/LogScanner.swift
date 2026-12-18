@@ -255,7 +255,7 @@ enum LogScanner {
     private static let outputTokensNeedle = Array("output_tokens".utf8)
     private static let cacheReadNeedle = Array("cache_read_tokens".utf8)
 
-    static func parseClaudeFile(_ path: String) throws -> [RawParsedEvent] {
+    static func parseClaudeFile(_ path: String) throws -> ParsedUsageFile {
         struct SeenClaude {
             let ts: Double
             let dedupKey: String
@@ -330,10 +330,10 @@ enum LogScanner {
                 cw: 0, cw5m: item.cw5m, cw1h: item.cw1h, out: item.outTok
             ))
         }
-        return events
+        return ParsedUsageFile(events)
     }
 
-    static func parseCodexFile(_ path: String, disableZstd: Bool = false) throws -> [RawParsedEvent] {
+    static func parseCodexFile(_ path: String, disableZstd: Bool = false) throws -> ParsedUsageFile {
         struct Tokens: Equatable {
             let inp: Int
             let cr: Int
@@ -368,6 +368,7 @@ enum LogScanner {
         var model: String? = nil
         var previous: (total: Int, tokens: Tokens)?
         var pendingRecord: (tokens: Tokens, index: Int?)?
+        var superseded: [Double] = []
         var seenResponses = Set<String>()
         var events: [RawParsedEvent] = []
 
@@ -426,8 +427,9 @@ enum LogScanner {
                 let lastDict = (info["last_token_usage"] as? [String: Any]) ?? [:]
 
                 let total = nonnegInt(totDict["total_tokens"])
-                defer { pendingRecord = nil }
+                // Repeated snapshots can precede the one that mirrors this response.
                 if let previous, total <= previous.total { return }
+                defer { pendingRecord = nil }
                 let current = Tokens(totDict)
                 let last = Tokens(lastDict)
                 // A fork's first snapshot includes parent totals. Only its last usage is new.
@@ -439,11 +441,13 @@ enum LogScanner {
                 if let record = pendingRecord, record.tokens == (last.isValid ? last : delta) {
                     // Preserve the existing day boundary for mirrored events. The
                     // two timestamps can be on different sides of local midnight.
-                    if let index = record.index, let raw = entry["timestamp"] as? String,
-                       let ts = parseISOUTCTimestamp(raw) {
-                        var event = record.tokens.event(ts: ts, model: events[index].model, prompt: record.tokens.inp)
-                        event.responseTs = events[index].ts
-                        events[index] = event
+                    if let raw = entry["timestamp"] as? String, let ts = parseISOUTCTimestamp(raw) {
+                        // Also cover the old indexed timestamp when the response was
+                        // indexed first, or a v1.0 snapshot came from the parent thread.
+                        superseded.append(record.index.map { events[$0].ts } ?? ts)
+                        if let index = record.index {
+                            events[index] = record.tokens.event(ts: ts, model: events[index].model, prompt: record.tokens.inp)
+                        }
                     }
                     return
                 }
@@ -461,7 +465,7 @@ enum LogScanner {
                 events.append(usage.event(ts: tsVal, model: activeModel, prompt: last.inp > 0 ? last.inp : usage.inp))
             }
         }
-        return events
+        return ParsedUsageFile(events, superseded: superseded)
     }
 
     private static func stringifyStepIndex(_ value: Any?) -> String? {
@@ -473,7 +477,7 @@ enum LogScanner {
         return String(describing: value)
     }
 
-    static func parseAgyFile(_ path: String) throws -> [RawParsedEvent] {
+    static func parseAgyFile(_ path: String) throws -> ParsedUsageFile {
         let parts = path.split(separator: "/").map(String.init)
         let convId: String
         if let brainIdx = parts.firstIndex(of: "brain"), brainIdx + 1 < parts.count {
@@ -519,7 +523,7 @@ enum LogScanner {
                 }
             }
         }
-        return events
+        return ParsedUsageFile(events)
     }
 
     // MARK: - Tool Event Scanners (Streaming, Low-Memory)

@@ -20,6 +20,7 @@ private let first = "2026-01-10T07:59:45Z"
 private let next = "2026-01-10T08:00:10Z"
 private let context = #"{"type":"turn_context","payload":{"model":"gpt-6.3-astra"}}"#
 private let ordinary = #"{"input_tokens":100,"cached_input_tokens":80,"cache_write_input_tokens":5,"output_tokens":30,"reasoning_output_tokens":20,"total_tokens":130}"#
+private let twice = #"{"input_tokens":200,"cached_input_tokens":160,"cache_write_input_tokens":10,"output_tokens":60,"total_tokens":260}"#
 private let compact = #"{"input_tokens":120,"cached_input_tokens":110,"output_tokens":20,"total_tokens":140}"#
 private let zero = #"{"input_tokens":0,"output_tokens":0,"total_tokens":30}"#
 
@@ -43,7 +44,7 @@ private func testCodex(_ dir: String) throws {
         response("r2", ordinary, extra: #","model":"gpt-6.1-sol""#), // no final snapshot
         response("r3", ordinary) // two distinct responses may have identical usage
     ])
-    let events = try LogScanner.parseCodexFile(path)
+    let events = try LogScanner.parseCodexFile(path).events
     check(events.map(\.promptTokens) == [100, 120, 100, 100], "one row per response, including compaction and EOF")
     check(events[0].ts == parseISOUTCTimestamp(next), "keep the original day for an existing mirrored event")
     check(events[0].inp == 15 && events[0].cr == 80 && events[0].cw == 5 && events[0].out == 30,
@@ -54,8 +55,14 @@ private func testCodex(_ dir: String) throws {
     let advanced = #"{"input_tokens":530,"cached_input_tokens":395,"output_tokens":53,"total_tokens":583}"#
     try fixture(path, [context, snapshot(inherited, ordinary), snapshot(inherited, ordinary),
                        snapshot(advanced, #"{"input_tokens":30,"output_tokens":3}"#)])
-    let legacy = try LogScanner.parseCodexFile(path)
+    let legacy = try LogScanner.parseCodexFile(path).events
     check(legacy.map(\.inp) == [15, 15] && legacy.map(\.out) == [30, 3], "legacy fork baseline and repeated counter")
+
+    try fixture(path, [context, snapshot(ordinary, ordinary), response("r2", ordinary, at: first),
+                       snapshot(ordinary, ordinary), snapshot(twice, ordinary)])
+    let repeated = try LogScanner.parseCodexFile(path).events
+    check(repeated.count == 2 && repeated.last?.ts == parseISOUTCTimestamp(next),
+          "a repeated counter between the response and its mirror must not duplicate usage")
 
     try fixture(path, [
         #"{"type":"session_meta","payload":{"id":"child"}}"#, context,
@@ -63,19 +70,19 @@ private func testCodex(_ dir: String) throws {
         response("invalid", "{}"), snapshot(advanced, compact),
         response("new", ordinary, extra: #","thread_id":"child""#)
     ])
-    let mixed = try LogScanner.parseCodexFile(path)
+    let mixed = try LogScanner.parseCodexFile(path).events
     check(mixed.count == 2 && mixed.last?.inp == 15, "skip foreign response and mirror, keep legacy fallback")
 
     try fixture(path, paired + [
         response("bad", "{}"),
         snapshot(#"{"input_tokens":320,"cached_input_tokens":270,"cache_write_input_tokens":10,"output_tokens":80,"total_tokens":400}"#, ordinary)
     ])
-    let recovered = try LogScanner.parseCodexFile(path)
+    let recovered = try LogScanner.parseCodexFile(path).events
     check(recovered.map(\.promptTokens) == [100, 120, 100] && recovered.map(\.out) == [30, 20, 30],
           "fallback after compaction must not recount the compaction in a cumulative delta")
 
     try fixture(path, [response("solo", compact, extra: #","model":"gpt-6.1-sol""#)])
-    check(try LogScanner.parseCodexFile(path).first?.out == 20, "self-contained records need no turn context")
+    check(try LogScanner.parseCodexFile(path).events.first?.out == 20, "self-contained records need no turn context")
 }
 
 private func testReports(_ config: BackendConfig) throws {
@@ -149,17 +156,20 @@ private func testReindex(_ config: BackendConfig) throws {
     let rc = sqlite3_exec(db, """
         DROP TABLE file_parser_versions;
         DELETE FROM events WHERE file_id IN (SELECT id FROM files WHERE source_key='test.jsonl') AND out=20;
+        DELETE FROM events WHERE tool='agy' AND model='<unknown-agy-model>';
         """, nil, nil, nil)
     sqlite3_close(db)
     check(rc == SQLITE_OK, "seed legacy index")
 
-    func collect(_ parser: @escaping @Sendable (String) throws -> [RawParsedEvent]) -> [Int] {
+    func collect(_ parser: @escaping UsageFileParser) -> [Int] {
         UsageDatabase.collectToolEvents(tool: "codex", paths: [path], cutoffTs: 0, config: config, parser: parser)
             .map { $0.inp + $0.cr + $0.cw + $0.out }.sorted()
     }
     check(collect { _ in throw MissingZstdError() } == [130, 130], "failed scan retains cached history")
     check(collect { try LogScanner.parseCodexFile($0) } == [130, 130, 140], "retry reindexes only the surviving file")
     check(collect { _ in fatalError("unchanged file parsed twice") } == [130, 130, 140], "refresh is idempotent")
+    let agy = LogScanner.scanAgyEvents(cutoffTs: 0, config: config) ?? []
+    check(agy.reduce(0) { $0 + $1.inp + $1.cr + $1.out } == 152, "unchanged Antigravity logs recover unnamed steps")
 }
 
 private func testDelayedMirror(_ config: BackendConfig) throws {
@@ -181,6 +191,39 @@ private func testDelayedMirror(_ config: BackendConfig) throws {
     check(scan() == [parseISOUTCTimestamp(end)!], "indexed late snapshot replaces the original response")
 }
 
+private func testInheritedMirror(_ config: BackendConfig) throws {
+    let path = config.codexHomeOverride! + "/sessions/fork.jsonl"
+    let older = "2031-01-10T01:00:00Z"
+    let inherited = "2031-01-10T01:01:00Z"
+    let pruned = "2031-01-10T01:01:30Z"
+    let own = "2031-01-10T01:02:00Z"
+    func scan() -> [Double] {
+        UsageDatabase.collectToolEvents(tool: "codex", paths: [path], cutoffTs: 0,
+                                        config: config, parser: { try LogScanner.parseCodexFile($0) })
+            .map(\.ts).filter { $0 >= parseISOUTCTimestamp(older)! }.sorted()
+    }
+    // Only the middle snapshot can still be identified in the current file.
+    let triple = #"{"input_tokens":300,"cached_input_tokens":240,"cache_write_input_tokens":15,"output_tokens":90,"total_tokens":390}"#
+    try fixture(path, [context, snapshot(ordinary, ordinary, at: older), snapshot(twice, ordinary, at: inherited),
+                       snapshot(triple, ordinary, at: pruned)])
+    check(scan().count == 3, "seed legacy fork")
+    let prefix = [
+        #"{"type":"session_meta","payload":{"id":"child"}}"#, context,
+        response("parent", ordinary, extra: #","thread_id":"parent""#, at: inherited),
+        snapshot(ordinary, ordinary, at: inherited)
+    ]
+    try fixture(path, prefix)
+    try FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: path)
+    let retained = [parseISOUTCTimestamp(older)!, parseISOUTCTimestamp(pruned)!]
+    check(scan() == retained, "live parent-only log retains only pruned history")
+    try fixture(path, prefix + [
+        response("child", ordinary, extra: #","thread_id":"child""#, at: own),
+        snapshot(twice, ordinary, at: own)
+    ])
+    check(scan() == retained + [parseISOUTCTimestamp(own)!],
+          "replace a cached parent mirror without removing earlier pruned history")
+}
+
 @main
 private struct UsageTests {
     static func main() throws {
@@ -199,6 +242,7 @@ private struct UsageTests {
         try testReports(config)
         try testReindex(config)
         try testDelayedMirror(config)
+        try testInheritedMirror(config)
         print("PASS: parser, token totals, pricing, chart data, metric preferences, incremental SQLite refresh")
     }
 }

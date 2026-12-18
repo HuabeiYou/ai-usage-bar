@@ -14,12 +14,31 @@ struct RawParsedEvent: Sendable {
     let cw5m: Int
     let cw1h: Int
     let out: Int
-
-    // A response can be indexed before its matching snapshot arrives. Replace
-    // that earlier row even if the reported event now uses the snapshot time.
-    var responseTs: Double? = nil
-    var replacementStart: Double { min(ts, responseTs ?? ts) }
 }
+
+struct ParsedUsageFile: Sendable {
+    let events: [RawParsedEvent]
+    let minTs: Double?
+    let maxTs: Double?
+    // In the retained prefix, replace only timestamps known to have been
+    // merged into a later event or identified as another thread's usage.
+    let supersededPrefix: Set<Double>
+
+    init(_ events: [RawParsedEvent], superseded: [Double] = []) {
+        self.events = events
+        var first: Double?
+        var last: Double?
+        for event in events {
+            first = min(first ?? event.ts, event.ts)
+            last = max(last ?? event.ts, event.ts)
+        }
+        minTs = first
+        maxTs = last
+        supersededPrefix = Set(superseded.filter { $0 < (first ?? .infinity) })
+    }
+}
+
+typealias UsageFileParser = @Sendable (String) throws -> ParsedUsageFile
 
 struct CollectedEventRow: Sendable {
     let sourceKey: String
@@ -61,22 +80,15 @@ private struct FileFingerprint: Equatable, Sendable {
     }
 }
 
-private enum StatResult {
-    case success(FileFingerprint)
-    case failure(Int32)
-}
-
-private func statFingerprint(_ path: String) -> StatResult {
+private func statFingerprint(_ path: String) -> FileFingerprint? {
     var st = stat()
-    if stat(path, &st) != 0 {
-        return .failure(errno)
-    }
+    guard stat(path, &st) == 0 else { return nil }
     let mtimeNs = Int64(st.st_mtimespec.tv_sec) * 1_000_000_000 + Int64(st.st_mtimespec.tv_nsec)
-    return .success(FileFingerprint(
+    return FileFingerprint(
         ino: Int64(bitPattern: UInt64(st.st_ino)),
         mtimeNs: mtimeNs,
         size: Int64(st.st_size)
-    ))
+    )
 }
 
 private struct DirtyFileItem: Sendable {
@@ -87,7 +99,7 @@ private struct DirtyFileItem: Sendable {
 
 private struct ParseFileOutcome: Sendable {
     let item: DirtyFileItem
-    let events: [RawParsedEvent]?
+    let parsed: ParsedUsageFile?
     let fpAfter: FileFingerprint?
     let missingZstd: Bool
     let failed: Bool
@@ -95,18 +107,18 @@ private struct ParseFileOutcome: Sendable {
 
 private func parseDirtyFile(
     _ item: DirtyFileItem,
-    parser: @Sendable (String) throws -> [RawParsedEvent]
+    parser: UsageFileParser
 ) -> ParseFileOutcome {
     do {
-        let events = try parser(item.path)
-        guard case .success(let fpAfter) = statFingerprint(item.path) else {
-            return ParseFileOutcome(item: item, events: nil, fpAfter: nil, missingZstd: false, failed: true)
+        let parsed = try parser(item.path)
+        guard let fpAfter = statFingerprint(item.path) else {
+            return ParseFileOutcome(item: item, parsed: nil, fpAfter: nil, missingZstd: false, failed: true)
         }
-        return ParseFileOutcome(item: item, events: events, fpAfter: fpAfter, missingZstd: false, failed: false)
+        return ParseFileOutcome(item: item, parsed: parsed, fpAfter: fpAfter, missingZstd: false, failed: false)
     } catch is MissingZstdError {
-        return ParseFileOutcome(item: item, events: nil, fpAfter: nil, missingZstd: true, failed: true)
+        return ParseFileOutcome(item: item, parsed: nil, fpAfter: nil, missingZstd: true, failed: true)
     } catch {
-        return ParseFileOutcome(item: item, events: nil, fpAfter: nil, missingZstd: false, failed: true)
+        return ParseFileOutcome(item: item, parsed: nil, fpAfter: nil, missingZstd: false, failed: true)
     }
 }
 
@@ -422,12 +434,12 @@ enum UsageDatabase {
         tool: String,
         paths: [String],
         cutoffTs: Double,
-        parser: @Sendable (String) throws -> [RawParsedEvent],
+        parser: UsageFileParser,
         onRow: (CollectedEventRow) -> Void
     ) {
         var bestByKey: [String: (path: String, fp: FileFingerprint)] = [:]
         for path in paths {
-            guard case .success(let fp) = statFingerprint(path) else { continue }
+            guard let fp = statFingerprint(path) else { continue }
             let skey = fileSourceKey(tool: tool, path: path)
             if let prev = bestByKey[skey], fp.mtimeNs < prev.fp.mtimeNs {
                 continue
@@ -438,7 +450,7 @@ enum UsageDatabase {
         for (skey, item) in bestByKey {
             if item.fp.mtimeSecs < cutoffTs { continue }
             do {
-                for ev in try parser(item.path) where ev.ts >= cutoffTs {
+                for ev in try parser(item.path).events where ev.ts >= cutoffTs {
                     onRow(CollectedEventRow(
                         sourceKey: skey,
                         ts: ev.ts,
@@ -474,7 +486,7 @@ enum UsageDatabase {
         useCache: Bool = true,
         retentionDays: Int? = nil,
         config: BackendConfig = .standard,
-        parser: @escaping @Sendable (String) throws -> [RawParsedEvent]
+        parser: @escaping UsageFileParser
     ) -> [CollectedEventRow] {
         var rows: [CollectedEventRow] = []
         streamToolEvents(
@@ -498,7 +510,7 @@ enum UsageDatabase {
         useCache: Bool = true,
         retentionDays: Int? = nil,
         config: BackendConfig = .standard,
-        parser: @escaping @Sendable (String) throws -> [RawParsedEvent],
+        parser: @escaping UsageFileParser,
         onRow: (CollectedEventRow) -> Void
     ) {
         setScanWarning(tool: tool, message: nil)
@@ -572,26 +584,28 @@ enum UsageDatabase {
                 }
             }
 
-            var liveKeys = Set<String>()
             var liveRows: [CollectedEventRow] = []
-            var liveMinTs: [String: Double] = [:]
+            var liveCoverage: [String: (start: Double, superseded: Set<Double>)] = [:]
             var skippedZst = 0
+
+            func useLive(_ key: String, _ parsed: ParsedUsageFile) {
+                liveCoverage[key] = (parsed.minTs ?? .infinity, parsed.supersededPrefix)
+                for ev in parsed.events where ev.ts >= cutoffTs {
+                    liveRows.append(CollectedEventRow(
+                        sourceKey: key, ts: ev.ts, dedupKey: ev.dedupKey, model: ev.model,
+                        promptTokens: ev.promptTokens, inp: ev.inp, cr: ev.cr,
+                        cw: ev.cw, cw5m: ev.cw5m, cw1h: ev.cw1h, out: ev.out
+                    ))
+                }
+            }
 
             // Deduplicate colliding .jsonl / .jsonl.zst by newest mtime_ns.
             var bestByKey: [String: (path: String, fp: FileFingerprint)] = [:]
             for path in paths {
                 let skey = fileSourceKey(tool: tool, path: path)
-                switch statFingerprint(path) {
-                case .success(let fp):
-                    if let prev = bestByKey[skey], fp.mtimeNs < prev.fp.mtimeNs {
-                        continue
-                    }
-                    bestByKey[skey] = (path, fp)
-                case .failure(let err):
-                    if err != ENOENT && cachedMeta[skey] != nil {
-                        liveKeys.insert(skey)
-                    }
-                }
+                guard let fp = statFingerprint(path) else { continue }
+                if let prev = bestByKey[skey], fp.mtimeNs < prev.fp.mtimeNs { continue }
+                bestByKey[skey] = (path, fp)
             }
 
             var dirtyItems: [DirtyFileItem] = []
@@ -613,7 +627,7 @@ enum UsageDatabase {
                 let skey: String
                 let path: String
                 let fp: FileFingerprint
-                let events: [RawParsedEvent]
+                let parsed: ParsedUsageFile
             }
 
             func commitBatch(prune: [String], upserts: [UpsertItem]) throws {
@@ -639,10 +653,11 @@ enum UsageDatabase {
                         let markParsed = try prepare(db, """
                             INSERT OR REPLACE INTO file_parser_versions(file_id, mtime_ns, version) VALUES (?, ?, ?)
                             """)
-                        // Events older than the file's earliest current event were dropped by the vendor
+                        // Events older than the earliest usage covered by this file were dropped by the vendor
                         // (compaction, rewrite, truncation): keep them so history outlives the log. Newer
                         // ones are re-inserted from the fresh parse, so the two sets never overlap in time.
                         let delReplaced = try prepare(db, "DELETE FROM events WHERE file_id = ? AND ts >= ?")
+                        let delSuperseded = try prepare(db, "DELETE FROM events WHERE file_id = ? AND ts = ?")
                         let delPathDup = try prepare(db, "DELETE FROM files WHERE tool = ? AND path = ? AND id != ?")
                         let updFile = try prepare(db, "UPDATE files SET path = ?, ino = ?, mtime_ns = ?, size = ? WHERE id = ?")
                         let fixRange = try prepare(db, """
@@ -665,6 +680,7 @@ enum UsageDatabase {
                             sqlite3_finalize(findOld)
                             sqlite3_finalize(markParsed)
                             sqlite3_finalize(delReplaced)
+                            sqlite3_finalize(delSuperseded)
                             sqlite3_finalize(delPathDup)
                             sqlite3_finalize(updFile)
                             sqlite3_finalize(fixRange)
@@ -674,28 +690,10 @@ enum UsageDatabase {
                         }
 
                         for item in upserts {
-                            guard case .success(let fpCommit) = statFingerprint(item.path) else {
-                                liveKeys.insert(item.skey)
-                                continue
-                            }
+                            guard let fpCommit = statFingerprint(item.path) else { continue }
                             if fpCommit != item.fp {
-                                liveKeys.insert(item.skey)
-                                liveMinTs[item.skey] = item.events.lazy.map(\.replacementStart).min() ?? .infinity
-                                for ev in item.events where ev.ts >= cutoffTs {
-                                    liveRows.append(CollectedEventRow(
-                                        sourceKey: item.skey, ts: ev.ts, dedupKey: ev.dedupKey, model: ev.model,
-                                        promptTokens: ev.promptTokens, inp: ev.inp, cr: ev.cr,
-                                        cw: ev.cw, cw5m: ev.cw5m, cw1h: ev.cw1h, out: ev.out
-                                    ))
-                                }
+                                useLive(item.skey, item.parsed)
                                 continue
-                            }
-
-                            var minTs: Double? = nil
-                            var maxTs: Double? = nil
-                            for ev in item.events {
-                                if minTs == nil || ev.ts < minTs! { minTs = ev.ts }
-                                if maxTs == nil || ev.ts > maxTs! { maxTs = ev.ts }
                             }
 
                             sqlite3_reset(findOld)
@@ -707,13 +705,21 @@ enum UsageDatabase {
                             let fileID: Int64
                             if let existingID {
                                 // Re-index in place, keeping events the file no longer contains.
-                                // No events now (emptied file): keep everything indexed before.
-                                if let replaceFrom = item.events.lazy.map(\.replacementStart).min() {
+                                // A genuinely empty file has no replacement boundary.
+                                if let replaceFrom = item.parsed.minTs {
                                     sqlite3_reset(delReplaced)
                                     sqlite3_bind_int64(delReplaced, 1, existingID)
                                     sqlite3_bind_double(delReplaced, 2, replaceFrom)
                                     guard sqlite3_step(delReplaced) == SQLITE_DONE else {
                                         throw UsageDatabaseError.sqlite("Event replace failed")
+                                    }
+                                }
+                                for timestamp in item.parsed.supersededPrefix {
+                                    sqlite3_reset(delSuperseded)
+                                    sqlite3_bind_int64(delSuperseded, 1, existingID)
+                                    sqlite3_bind_double(delSuperseded, 2, timestamp)
+                                    guard sqlite3_step(delSuperseded) == SQLITE_DONE else {
+                                        throw UsageDatabaseError.sqlite("Superseded event removal failed")
                                     }
                                 }
 
@@ -751,15 +757,15 @@ enum UsageDatabase {
                                 sqlite3_bind_int64(insFile, 4, item.fp.ino)
                                 sqlite3_bind_int64(insFile, 5, item.fp.mtimeNs)
                                 sqlite3_bind_int64(insFile, 6, item.fp.size)
-                                if let minTs { sqlite3_bind_double(insFile, 7, minTs) } else { sqlite3_bind_null(insFile, 7) }
-                                if let maxTs { sqlite3_bind_double(insFile, 8, maxTs) } else { sqlite3_bind_null(insFile, 8) }
+                                if let minTs = item.parsed.minTs { sqlite3_bind_double(insFile, 7, minTs) } else { sqlite3_bind_null(insFile, 7) }
+                                if let maxTs = item.parsed.maxTs { sqlite3_bind_double(insFile, 8, maxTs) } else { sqlite3_bind_null(insFile, 8) }
                                 guard sqlite3_step(insFile) == SQLITE_DONE else {
                                     throw UsageDatabaseError.sqlite("File insert failed")
                                 }
                                 fileID = sqlite3_last_insert_rowid(db)
                             }
 
-                            for ev in item.events {
+                            for ev in item.parsed.events {
                                 sqlite3_reset(insEvent)
                                 sqlite3_bind_int64(insEvent, 1, fileID)
                                 bindText(insEvent, 2, tool)
@@ -850,20 +856,12 @@ enum UsageDatabase {
                         }
                         continue
                     }
-                    guard let events = out.events, let fpAfter = out.fpAfter else { continue }
+                    guard let parsed = out.parsed, let fpAfter = out.fpAfter else { continue }
                     let isQuiet = (out.item.fp == fpAfter) && ((now - fpAfter.mtimeSecs) >= activeFileQuietSecs)
                     if isQuiet {
-                        toUpsert.append(UpsertItem(skey: out.item.skey, path: out.item.path, fp: fpAfter, events: events))
+                        toUpsert.append(UpsertItem(skey: out.item.skey, path: out.item.path, fp: fpAfter, parsed: parsed))
                     } else {
-                        liveKeys.insert(out.item.skey)
-                        liveMinTs[out.item.skey] = events.lazy.map(\.replacementStart).min() ?? .infinity
-                        for ev in events where ev.ts >= cutoffTs {
-                            liveRows.append(CollectedEventRow(
-                                sourceKey: out.item.skey, ts: ev.ts, dedupKey: ev.dedupKey, model: ev.model,
-                                promptTokens: ev.promptTokens, inp: ev.inp, cr: ev.cr,
-                                cw: ev.cw, cw5m: ev.cw5m, cw1h: ev.cw1h, out: ev.out
-                            ))
-                        }
+                        useLive(out.item.skey, parsed)
                     }
                 }
 
@@ -878,7 +876,7 @@ enum UsageDatabase {
             }
 
             let orderClause = (tool == "agy") ? "ORDER BY e.file_id, e.rowid" : ""
-            let needsSourceKey = !liveKeys.isEmpty
+            let needsSourceKey = !liveCoverage.isEmpty
             let qSQL = needsSourceKey
                 ? """
                     SELECT f.source_key, e.ts, e.dedup_key, e.model, e.prompt_tokens,
@@ -903,10 +901,9 @@ enum UsageDatabase {
             var modelIntern: [String: String] = [:]
             while sqlite3_step(qStmt) == SQLITE_ROW {
                 let skey = needsSourceKey ? columnString(qStmt, 0) : ""
-                if needsSourceKey && liveKeys.contains(skey) {
-                    // A live file's current events come from its fresh parse; stored events older than
-                    // its earliest one are history the file no longer holds, so they still count.
-                    guard let liveMin = liveMinTs[skey], sqlite3_column_double(qStmt, 1) < liveMin else { continue }
+                if needsSourceKey, let coverage = liveCoverage[skey] {
+                    let ts = sqlite3_column_double(qStmt, 1)
+                    guard ts < coverage.start, !coverage.superseded.contains(ts) else { continue }
                 }
                 let rawModel = columnString(qStmt, 3)
                 let internedModel: String
