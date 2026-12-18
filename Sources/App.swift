@@ -144,8 +144,8 @@ final class StatusItemController: NSObject, NSPopoverDelegate {
         }
     }
 
-    func invalidateAnalyticsIfNeeded() {
-        reportStore.invalidateAndReloadIfNeeded(isAnalyticsVisible: nav.screen == .analytics)
+    func invalidateAnalyticsIfNeeded(repriced: AnalyticsReport? = nil) {
+        reportStore.invalidateAndReloadIfNeeded(isAnalyticsVisible: nav.screen == .analytics, repriced: repriced)
     }
 
     func showPopover() {
@@ -335,7 +335,7 @@ final class StatusItemController: NSObject, NSPopoverDelegate {
             let ts = L10n.formatTimeHM(report.generatedAt)
             tipParts.append(L10n.text("stale · as of \(ts)", zh: "已过期 · 截至 \(ts)"))
         }
-        if let unpricedCount = report.apiCostSummary?.unpriced.count, unpricedCount > 0 {
+        if let unpricedCount = report.apiCostSummary?.missingPrices.count, unpricedCount > 0 {
             tipParts.append(L10n.text("⚠ \(unpricedCount) unpriced", zh: "⚠ \(unpricedCount) 个未定价"))
         }
         let readable = tipParts.joined(separator: " · ")
@@ -510,8 +510,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         reportStore.isUsageRefreshing = { [weak store] in
             store?.isRefreshing ?? false
         }
-        store.onCatalogUpdated = { [weak controller] in
-            controller?.invalidateAnalyticsIfNeeded()
+        store.onCatalogUpdated = { [weak controller] repriced in
+            controller?.invalidateAnalyticsIfNeeded(repriced: repriced)
+        }
+        store.onWeeklyScan = { [weak reportStore] scan in
+            reportStore?.prefetchWeek(scan)
         }
         store.onReportUpdated = { [weak self] previous, current in
             guard let self else { return }

@@ -2,16 +2,16 @@
 
 **English** | [简体中文](README.zh-CN.md)
 
-A lightweight, native macOS menu bar app for tracking **Codex**, **Claude Code**, and **Antigravity** subscription quotas, pacing, and local API-equivalent analytics.
+Track **Codex**, **Claude Code**, and **Antigravity** quotas from the macOS menu bar. See how long your quota will last, then compare token usage, cache hit rates, and estimated API costs by day and model.
 
 Built in **100% pure Swift 6** (macOS 14+, zero Xcode project, zero SwiftPM packages, zero Python dependency, ~28 MB memory footprint).
 
 <p align="center">
-  <img src="screenshots/hero.png" alt="AI Usage menu bar popover showing Usage quotas and 7-day Analytics" width="880" />
+  <img src="screenshots/hero.png" alt="AI Usage showing remaining quotas and a seven-day Tokens chart with a per-model breakdown" width="880" />
 </p>
 
 > [!IMPORTANT]
-> **100% Local & TOS-Safe (Zero Ban Risk):** Unlike tools that extract OAuth tokens, browser cookies, or Keychain credentials to call undocumented APIs, **AI Usage never touches credentials**. It only invokes the official `codex`, `claude`, and `agy` CLIs and reads local logs already on your Mac. Zero user data is ever uploaded; indexed history is stored in an unencrypted local SQLite file you own. ([Details ↓](#privacy--tos-safety))
+> **Your session logs stay on your Mac.** AI Usage checks quotas through the official `codex`, `claude`, and `agy` CLIs. It computes analytics locally and stores the usage index in an unencrypted SQLite file. [How it works](#privacy-and-data-sources)
 
 ## Features
 
@@ -20,7 +20,7 @@ Built in **100% pure Swift 6** (macOS 14+, zero Xcode project, zero SwiftPM pack
 - **Quota-Reactive Chibi Avatars (Optional)**: 12 custom MIT-licensed character states (`Happy`, `Busy`, `Dizzy`, `Depleted`) that reflect each tool's remaining quota at a glance — or toggle **Character avatars** off in Settings for a minimal, compact layout.
 - **English & Simplified Chinese UI**: Automatically follows your macOS system language, with instant live switching (`System` / `English` / `简体中文`) in Settings.
 - **Quota Notifications**: Optional native macOS alerts (off by default, deduplicated once per reset cycle) for low quota (`≤10%` or depleted), quota resets after hitting `0%`, and expiring Codex free-reset credits.
-- **Built-in Analytics (7d / 30d / 90d)**: Estimates equivalent API value, request counts, cache hit rates (with dynamic Y-axis), and per-model breakdowns — indexed incrementally in local SQLite (`~/.local/share/ai-usage/usage.sqlite`) so history survives vendor CLI log pruning.
+- **Built-in Analytics (7d / 30d / 90d)**: See API-equivalent value, total tokens, cache hit rates and per-model breakdowns. Local SQLite indexing (`~/.local/share/ai-usage/usage.sqlite`) preserves history when a CLI prunes its logs.
 - **Automatic Pricing Catalog**: Syncs model pricing from LiteLLM and `models.dev` with ETag caching, with local overrides in `~/.config/ai-usage/prices.json`.
 - **Keyboard Shortcuts**: `⌘R` refresh, `⌘,` settings, `⌘1`/`⌘2`/`⌘3` switch 7d/30d/90d in Analytics, `Esc` / `⌘[` return to Usage, `⌘W` close, `⌘Q` quit. Drag the popover to detach it as a floating window.
 
@@ -48,7 +48,7 @@ open "$HOME/Applications/AI Usage.app"
 
 ### Option 2: Download prebuilt Universal Binary
 
-1. Download `AI-Usage-v1.0-macos-universal.zip` from [GitHub Releases](https://github.com/HuabeiYou/ai-usage-bar/releases).
+1. Download [AI-Usage-v1.1-macos-universal.zip](https://github.com/HuabeiYou/ai-usage-bar/releases/download/v1.1/AI-Usage-v1.1-macos-universal.zip) and verify it against the [SHA-256 checksum](https://github.com/HuabeiYou/ai-usage-bar/releases/download/v1.1/AI-Usage-v1.1-macos-universal.zip.sha256).
 2. Unzip and move **AI Usage.app** to `/Applications`.
 3. Because this free open-source build is ad-hoc signed (not notarized with a paid Apple Developer ID), remove macOS's download quarantine flag once before launching:
 
@@ -66,9 +66,9 @@ xattr -cr "/Applications/AI Usage.app"
 
 The `xattr` step is needed for the same reason as Option 2.
 
-## Privacy & TOS Safety
+## Privacy and data sources
 
-Unlike some menu bar apps that extract your OAuth tokens, browser cookies, or Keychain credentials to call undocumented private APIs (which can risk ToS violations or account bans), **AI Usage never touches credentials of any kind**. It only runs the exact same official CLI commands you can run yourself in a terminal:
+Each official CLI handles its own sign-in. AI Usage uses these commands for quota checks without extracting OAuth tokens, browser cookies, or Keychain credentials.
 
 - `codex app-server` (`account/rateLimits/read`)
 - `claude auth status` and `claude -p /usage`
@@ -80,6 +80,14 @@ Analytics are computed strictly offline from your local session logs (`~/.codex/
 
 ## FAQ
 
+- **How fresh is Analytics when I open it?**
+  The 7-day view shares the local log scan with Usage. It can show the results while quota requests are still running. When you open a report that's at least five minutes old, it refreshes in the background. Press **⌘R** in Analytics to rescan the selected period right away.
+- **What does Tokens include?**
+  Input plus output. Cache reads and writes count once as input. Reasoning already included in output counts once. Hover over the total to see the split, or select **Tokens** to rank models by volume. Unpriced usage, including Antigravity steps with no model name, counts toward tokens and is excluded from the API value estimate.
+- **How do I check what was excluded from API value?**
+  Hover over **API value** to see how many tokens Antigravity logged without a model name. These steps appear in the model breakdown with a dash for their value. A missing price for a named model still triggers a warning.
+- **Why did my historical totals change after upgrading?**
+  The app rechecks available Codex and Antigravity logs in the selected period. It counts Codex compactions even when the running counter does not change, and counts a response and its matching counter only once. Older entries whose logs have been removed remain in the index, but missing usage in those files cannot be recovered.
 - **Why is a newly released model shown as "unpriced" (or slightly off)?**  
   Equivalent API value is calculated from the public LiteLLM and `models.dev` catalogs. When a brand-new model launches, upstream catalogs can lag briefly — click **Update** to refresh the catalog, or add custom prices/aliases in `~/.config/ai-usage/prices.json`.
 - **Why doesn't my history go back further than a few weeks on first install?**  
@@ -94,6 +102,8 @@ Settings are managed from the in-app **Settings** pop-up (`⌘,`) and stored loc
 - `~/.config/ai-usage/settings.json` — interface language, menu bar display mode, optional character avatars toggle, notification preferences, and local history retention (`Forever` by default).
 - `~/.config/ai-usage/prices.json` — optional custom model prices, aliases, and ignored models.
 - `~/.local/share/ai-usage/usage.sqlite` — local incremental log index.
+
+Run `./Tests/run.sh` on macOS to check the parsers, token totals and incremental indexing using temporary fixtures.
 
 ## Packaging a Release
 

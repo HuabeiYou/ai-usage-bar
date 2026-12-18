@@ -16,8 +16,9 @@ final class UsageStore: ObservableObject {
     @Published private(set) var priceActionError: String?
     @Published var isPopoverOpen = false
 
-    var onCatalogUpdated: (() -> Void)?
+    var onCatalogUpdated: ((AnalyticsReport?) -> Void)?
     var onReportUpdated: ((_ previous: UsageReport?, _ current: UsageReport) -> Void)?
+    var onWeeklyScan: ((Task<AnalyticsReport, Never>) -> Void)?
 
     private var timer: Timer?
     private var wakeObserver: (any NSObjectProtocol)?
@@ -145,10 +146,13 @@ final class UsageStore: ObservableObject {
         inFlightPricesMtime = startPricesMtime
         hasInFlightPricesMtime = true
 
+        let scan = Task.detached(priority: .utility) { await UsageService.scanWeek() }
+        onWeeklyScan?(Task { await scan.value.report })
+
         Task {
             let previousReport = report
-            let rawReport = await Task.detached(priority: .utility) {
-                await UsageService.fetchUsageReport(updatePrices: updatePrices)
+            let (rawReport, repriced) = await Task.detached(priority: .utility) {
+                await UsageService.fetchUsageReport(scan: scan, updatePrices: updatePrices)
             }.value
 
             let (newReport, hadTransientError) = mergePreservingLastGood(rawReport)
@@ -156,7 +160,7 @@ final class UsageStore: ObservableObject {
             refreshError = nil
             lastObservedPricesMtime = startPricesMtime
 
-            let hasUnpriced = !(newReport.apiCostSummary?.unpriced.isEmpty ?? true)
+            let hasUnpriced = !(newReport.apiCostSummary?.missingPrices.isEmpty ?? true)
             let syncErr = newReport.pricing?.lastError
             let verified = (newReport.pricing?.updateVerified == true) && (syncErr?.isEmpty ?? true)
             if updatePrices {
@@ -164,7 +168,6 @@ final class UsageStore: ObservableObject {
                     ? L10n.text("Catalog sync failed: \(syncErr!)", zh: "价格目录同步失败：\(syncErr!)")
                     : nil
                 justUpdatedCatalog = hasUnpriced && verified
-                onCatalogUpdated?()
             } else {
                 if syncErr?.isEmpty ?? true {
                     catalogUpdateError = nil
@@ -183,6 +186,8 @@ final class UsageStore: ObservableObject {
             }
             if currentPricesMtime() != startPricesMtime {
                 queuedRefreshUpdatePrices = queuedRefreshUpdatePrices ?? false
+            } else if let repriced {
+                onCatalogUpdated?(repriced)
             }
 
             isRefreshing = false
@@ -213,7 +218,7 @@ final class UsageStore: ObservableObject {
             } else {
                 catalogUpdateError = nil
             }
-            onCatalogUpdated?()
+            onCatalogUpdated?(nil)
             isUpdatingPrices = false
         }
     }
@@ -344,6 +349,7 @@ final class PopoverNavigation: ObservableObject {
 @MainActor
 final class ReportStore: ObservableObject {
     private static let metricKey = "reportMetric"
+    private let config: BackendConfig
 
     @Published var selectedTimeframe: ReportTimeframe {
         didSet {
@@ -368,7 +374,6 @@ final class ReportStore: ObservableObject {
     var onPricesMutated: (() -> Void)?
     var isUsageRefreshing: (() -> Bool)?
 
-    private var loadedAt: [Int: Date] = [:]
     private var generationByDays: [Int: Int] = [:]
     private var pendingReload: [Int: Bool] = [:]
     private var isAnalyticsVisible = false
@@ -376,10 +381,11 @@ final class ReportStore: ObservableObject {
     private var lastObservedPricesMtime: Date?
     private var prefetchTask: Task<Void, Never>?
 
-    init() {
+    init(config: BackendConfig = .standard) {
+        self.config = config
         self.selectedTimeframe = .week
         let savedMetric = UserDefaults.standard.string(forKey: Self.metricKey) ?? ""
-        self.selectedMetric = ReportMetric(rawValue: savedMetric) ?? .apiValue
+        self.selectedMetric = ReportMetric(savedValue: savedMetric)
     }
 
     var currentReport: AnalyticsReport? {
@@ -399,7 +405,7 @@ final class ReportStore: ObservableObject {
     }
 
     private var pricesPath: String {
-        currentReport?.pricing?.pricesPath ?? BackendConfig.standard.pricesPath
+        currentReport?.pricing?.pricesPath ?? config.pricesPath
     }
 
     private func currentPricesMtime() -> Date? {
@@ -409,28 +415,51 @@ final class ReportStore: ObservableObject {
     private func invalidateAllCaches() {
         prefetchTask?.cancel()
         prefetchTask = nil
-        loadedAt.removeAll()
+        hasObservedPrices = false
+        lastObservedPricesMtime = nil
+        reports.removeAll()
         errorsByDays.removeAll()
         for tf in ReportTimeframe.allCases {
             generationByDays[tf.rawValue] = (generationByDays[tf.rawValue] ?? 0) + 1
         }
     }
 
+    private func isFresh(_ days: Int, at now: Date = Date()) -> Bool {
+        guard let report = reports[days], report.start == localWindowStart(days: days, now: now),
+              !report.tools.contains(where: { $0.error != nil }) else { return false }
+        return (0..<300).contains(now.timeIntervalSince(report.generatedAt))
+    }
+
+    // Start the ordinary report load with the quota refresh's local work.
+    // Opening analytics in the meantime joins it, while a manual refresh can
+    // still request another scan. No raw log records enter the UI cache.
+    @discardableResult
+    func prefetchWeek(_ scan: Task<AnalyticsReport, Never>) -> Task<Void, Never> {
+        let days = ReportTimeframe.week.rawValue
+        let mtime = currentPricesMtime()
+        if hasObservedPrices && mtime != lastObservedPricesMtime {
+            invalidateAllCaches()
+            if isAnalyticsVisible && selectedTimeframe != .week {
+                load(timeframe: selectedTimeframe, force: true)
+            }
+        }
+        let generation = generationByDays[days]
+        return Task {
+            guard generation == generationByDays[days], mtime == currentPricesMtime() else { return }
+            let ok = await executeLoad(days: days, isPrefetch: false, weeklyScan: scan)
+            if ok && isAnalyticsVisible && selectedTimeframe == .week { schedulePrefetch() }
+        }
+    }
+
     func analyticsWillAppear() {
         isAnalyticsVisible = true
-        let mtime = currentPricesMtime()
-        let pricesChanged = hasObservedPrices && mtime != lastObservedPricesMtime
-        if pricesChanged {
-            invalidateAllCaches()
-        }
+        let pricesChanged = hasObservedPrices && currentPricesMtime() != lastObservedPricesMtime
+        if pricesChanged { invalidateAllCaches() }
         let days = selectedTimeframe.rawValue
-        let stale = loadedAt[days].map {
-            Date().timeIntervalSince($0) > 300 || !Calendar.current.isDateInToday($0)
-        } ?? true
-        if reports[days] == nil || stale || pricesChanged {
-            load(timeframe: selectedTimeframe, force: true, prefetchOthers: true)
-        } else {
+        if isFresh(days) {
             schedulePrefetch()
+        } else {
+            load(timeframe: selectedTimeframe, force: pricesChanged, prefetchOthers: true)
         }
     }
 
@@ -449,10 +478,24 @@ final class ReportStore: ObservableObject {
         }
     }
 
-    func invalidateAndReloadIfNeeded(isAnalyticsVisible: Bool) {
+    func invalidateAndReloadIfNeeded(isAnalyticsVisible: Bool, repriced: AnalyticsReport? = nil) {
+        // A catalog sync can finish after a manual refresh. Only substitute
+        // recalculated prices for the exact scan used to compute them.
+        let week = ReportTimeframe.week.rawValue
+        let sameScan = !loadingDays.contains(week) && repriced != nil &&
+            repriced?.generatedAt == reports[week]?.generatedAt
         invalidateAllCaches()
+        if sameScan, let repriced, repriced.start == localWindowStart(days: week) {
+            reports[week] = repriced
+            hasObservedPrices = true
+            lastObservedPricesMtime = currentPricesMtime()
+        }
         if isAnalyticsVisible {
-            load(timeframe: selectedTimeframe, force: true, prefetchOthers: true)
+            if isFresh(selectedTimeframe.rawValue) {
+                schedulePrefetch()
+            } else {
+                load(timeframe: selectedTimeframe, force: true, prefetchOthers: true)
+            }
         }
     }
 
@@ -490,18 +533,16 @@ final class ReportStore: ObservableObject {
 
     func load(timeframe: ReportTimeframe, force: Bool, prefetchOthers: Bool = false) {
         let days = timeframe.rawValue
+        if let report = reports[days], report.start != localWindowStart(days: days) {
+            reports.removeValue(forKey: days)
+        }
         if loadingDays.contains(days) {
             if force {
                 pendingReload[days] = (pendingReload[days] ?? false) || prefetchOthers
             }
             return
         }
-        if !force, let ts = loadedAt[days],
-           Date().timeIntervalSince(ts) < 300,
-           Calendar.current.isDateInToday(ts),
-           reports[days] != nil {
-            return
-        }
+        if !force && isFresh(days) { return }
         Task {
             let ok = await executeLoad(days: days, isPrefetch: false)
             if ok && prefetchOthers && isAnalyticsVisible {
@@ -517,7 +558,9 @@ final class ReportStore: ObservableObject {
     }
 
     @discardableResult
-    private func executeLoad(days: Int, isPrefetch: Bool) async -> Bool {
+    private func executeLoad(
+        days: Int, isPrefetch: Bool, weeklyScan: Task<AnalyticsReport, Never>? = nil
+    ) async -> Bool {
         if loadingDays.contains(days) { return false }
         let gen = (generationByDays[days] ?? 0) + 1
         generationByDays[days] = gen
@@ -536,22 +579,25 @@ final class ReportStore: ObservableObject {
             self.slowLoadDays.insert(days)
         }
 
-        let loaded = await Task.detached(priority: .utility) {
-            UsageService.fetchAnalyticsReport(days: days)
-        }.value
+        let loaded: AnalyticsReport
+        if let weeklyScan {
+            loaded = await weeklyScan.value
+        } else {
+            loaded = await Task.detached(priority: .utility) { [config] in
+                UsageService.fetchAnalyticsReport(days: days, config: config)
+            }.value
+        }
 
         slowTask.cancel()
         loadingDays.remove(days)
         slowLoadDays.remove(days)
 
-        guard generationByDays[days] == gen else {
-            drainPendingReload(for: days)
-            return false
-        }
-        if isPrefetch && Task.isCancelled {
+        let superseded = weeklyScan != nil && loaded.generatedAt < (reports[days]?.generatedAt ?? .distantPast)
+        guard generationByDays[days] == gen, loaded.start == localWindowStart(days: days),
+              !(isPrefetch && Task.isCancelled), !superseded else {
             if pendingReload[days] != nil {
                 drainPendingReload(for: days)
-            } else if isAnalyticsVisible && days == selectedTimeframe.rawValue && reports[days] == nil {
+            } else if isAnalyticsVisible && selectedTimeframe.rawValue == days && !isFresh(days) {
                 load(timeframe: selectedTimeframe, force: true, prefetchOthers: true)
             }
             return false
@@ -565,7 +611,6 @@ final class ReportStore: ObservableObject {
             return false
         }
         reports[days] = loaded
-        loadedAt[days] = Date()
         errorsByDays.removeValue(forKey: days)
         hasObservedPrices = true
         lastObservedPricesMtime = startMtime
@@ -593,12 +638,7 @@ final class ReportStore: ObservableObject {
             for tf in others {
                 guard !Task.isCancelled, let self, self.isAnalyticsVisible else { return }
                 let days = tf.rawValue
-                if let ts = self.loadedAt[days],
-                   Date().timeIntervalSince(ts) < 300,
-                   Calendar.current.isDateInToday(ts),
-                   self.reports[days] != nil {
-                    continue
-                }
+                if self.isFresh(days) { continue }
                 if self.loadingDays.contains(days) { continue }
                 _ = await self.executeLoad(days: days, isPrefetch: true)
             }

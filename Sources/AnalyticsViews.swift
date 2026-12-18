@@ -75,6 +75,12 @@ private struct ReportBarPoint: Identifiable {
     let date: Date
     let tool: UsageTool
     let value: Double
+
+    var barStyle: AnyShapeStyle {
+        // Keep short Antigravity segments from looking like two stacked series.
+        if tool == .agy { return AnyShapeStyle(tool.brandColor) }
+        return AnyShapeStyle(LinearGradient(colors: tool.barGradientColors, startPoint: .bottom, endPoint: .top))
+    }
 }
 
 private struct ReportCachePoint: Identifiable {
@@ -91,11 +97,11 @@ private struct ReportModelRow: Identifiable {
     let id: String
     let model: String
     let tool: UsageTool
-    let requests: Int
+    let tokens: Int
     let cacheHitPct: Double?
     let usd: Double?
     let share: Double
-    let isUnpriced: Bool
+    var missingPrice: Bool { usd == nil && model != PricingCatalog.unknownAgyModel }
 }
 
 struct AnalyticsPane: View {
@@ -156,8 +162,8 @@ struct AnalyticsPane: View {
         activeToolReports.reduce(0) { $0 + $1.usd }
     }
 
-    private var totalRequests: Int {
-        activeToolReports.reduce(0) { $0 + $1.requests }
+    private var totalTokens: Int {
+        activeToolReports.reduce(0) { $0 + $1.tokens }
     }
 
     private var totalInputTokens: Int {
@@ -172,17 +178,6 @@ struct AnalyticsPane: View {
         totalInputTokens > 0 ? (Double(totalCacheReadTokens) / Double(totalInputTokens) * 100.0) : nil
     }
 
-    private var isLowerBound: Bool {
-        activeToolReports.contains { $0.lowerBound }
-    }
-
-    private var activeUnpricedModels: [String] {
-        var seen = Set<String>()
-        return activeToolReports.flatMap(\.unpriced).compactMap {
-            seen.insert($0.model).inserted ? $0.model : nil
-        }
-    }
-
     private var barPoints: [ReportBarPoint] {
         guard !dates.isEmpty else { return [] }
         var points: [ReportBarPoint] = []
@@ -193,7 +188,7 @@ struct AnalyticsPane: View {
                 let val: Double
                 switch store.selectedMetric {
                 case .apiValue: val = tr.daily.usd[idx]
-                case .requests: val = Double(tr.daily.requests[idx])
+                case .tokens: val = Double(tr.daily.tokens[idx])
                 case .cacheHit: val = 0
                 }
                 points.append(ReportBarPoint(
@@ -260,11 +255,10 @@ struct AnalyticsPane: View {
                     id: "p-\(tr.tool.rawValue)-\(m.model)",
                     model: m.model,
                     tool: tr.tool,
-                    requests: m.requests,
+                    tokens: m.tokens,
                     cacheHitPct: m.cacheHitPct,
                     usd: m.usd,
-                    share: (totalUsd > 0 || modelSum > 0) ? (m.usd / denom) : 0,
-                    isUnpriced: false
+                    share: (totalUsd > 0 || modelSum > 0) ? (m.usd / denom) : 0
                 ))
             }
             for u in tr.unpriced {
@@ -272,16 +266,18 @@ struct AnalyticsPane: View {
                     id: "u-\(tr.tool.rawValue)-\(u.model)",
                     model: u.model,
                     tool: tr.tool,
-                    requests: u.requests,
+                    tokens: u.tokens,
                     cacheHitPct: nil,
                     usd: nil,
-                    share: 0,
-                    isUnpriced: true
+                    share: 0
                 ))
             }
         }
+        if store.selectedMetric == .tokens {
+            return (priced + unpriced).sorted { $0.tokens > $1.tokens }
+        }
         priced.sort { ($0.usd ?? 0) > ($1.usd ?? 0) }
-        unpriced.sort { $0.requests > $1.requests }
+        unpriced.sort { $0.tokens > $1.tokens }
         return priced + unpriced
     }
 
@@ -419,30 +415,35 @@ struct AnalyticsPane: View {
         let spacing: CGFloat = 8
         let columns = Array(repeating: GridItem(.flexible(), spacing: spacing), count: 3)
         let dailyUsd = totalUsd / Double(max(1, days))
-        let dailyReqs = Int((Double(totalRequests) / Double(max(1, days))).rounded())
+        let showPriceWarning = activeToolReports.contains(where: \.hasPriceWarning)
+        let unnamedTokens = activeToolReports.reduce(0) { $0 + $1.unnamedTokens }
+        let price = "\(showPriceWarning ? "≥" : "")\(formatUSD(totalUsd, exact: true))"
+        let priceSummary = L10n.text(
+            "\(price) total · \(formatUSD(dailyUsd, exact: true))/day",
+            zh: "总计 \(price) · 日均 \(formatUSD(dailyUsd, exact: true))",
+            lang: lang
+        )
+        let dailyTokens = Int((Double(totalTokens) / Double(max(1, days))).rounded())
+        let outputTokens = totalTokens - totalInputTokens
         let perDayUnit = L10n.text("/d", zh: "/天", lang: lang)
         return LazyVGrid(columns: columns, spacing: spacing) {
             kpiCard(
                 label: L10n.text("API value", zh: "API 价值", lang: lang),
-                value: "\(isLowerBound ? "≥" : "")\(formatCompactUSD(totalUsd))",
-                valueColor: isLowerBound ? Color(nsColor: .systemOrange) : .primary,
-                showWarning: isLowerBound,
+                value: "\(showPriceWarning ? "≥" : "")\(formatCompactUSD(totalUsd))",
+                valueColor: showPriceWarning ? Color(nsColor: .systemOrange) : .primary,
+                showWarning: showPriceWarning,
                 subline: "\(formatCompactUSD(dailyUsd))\(perDayUnit)",
-                tooltip: L10n.text(
-                    "\(isLowerBound ? "≥" : "")\(formatUSD(totalUsd, exact: true)) total · \(formatUSD(dailyUsd, exact: true))/day",
-                    zh: "总计 \(isLowerBound ? "≥" : "")\(formatUSD(totalUsd, exact: true)) · 日均 \(formatUSD(dailyUsd, exact: true))",
-                    lang: lang
-                )
+                tooltip: L10n.apiValueHelp(priceSummary, unnamedTokens: unnamedTokens, lang: lang)
             )
             kpiCard(
-                label: L10n.text("Requests", zh: "请求数", lang: lang),
-                value: formatCompactCount(totalRequests),
+                label: L10n.text("Tokens", zh: "Token 数", lang: lang),
+                value: formatCompactCount(totalTokens),
                 valueColor: .primary,
                 showWarning: false,
-                subline: "\(formatCompactCount(dailyReqs))\(perDayUnit)",
+                subline: "\(formatCompactCount(dailyTokens))\(perDayUnit)",
                 tooltip: L10n.text(
-                    "\(totalRequests.formatted()) requests · \(dailyReqs.formatted())/day",
-                    zh: "\(totalRequests.formatted()) 次请求 · 日均 \(dailyReqs.formatted()) 次",
+                    "\(totalTokens.formatted()) tokens · \(dailyTokens.formatted())/day\n\(totalInputTokens.formatted()) input (including cache) · \(outputTokens.formatted()) output",
+                    zh: "共 \(totalTokens.formatted()) 个 token · 日均 \(dailyTokens.formatted()) 个\n输入 \(totalInputTokens.formatted())（含缓存）· 输出 \(outputTokens.formatted())",
                     lang: lang
                 )
             )
@@ -551,6 +552,7 @@ struct AnalyticsPane: View {
                         .fontWeight(.medium)
                     Text(chipMetricText(for: tr))
                         .monospacedDigit()
+                        .minimumScaleFactor(0.85)
                         .foregroundStyle(.secondary)
                 }
                 .font(.system(size: 10.5, design: .rounded))
@@ -565,10 +567,10 @@ struct AnalyticsPane: View {
         switch store.selectedMetric {
         case .apiValue:
             let share = totalUsd > 0 ? Int((tr.usd / totalUsd * 100).rounded()) : 0
-            return "\(tr.lowerBound ? "≥" : "")\(formatCompactUSD(tr.usd)) (\(share)%)"
-        case .requests:
-            let share = totalRequests > 0 ? Int((Double(tr.requests) / Double(totalRequests) * 100).rounded()) : 0
-            return "\(formatCompactCount(tr.requests)) (\(share)%)"
+            return "\(tr.hasPriceWarning ? "≥" : "")\(formatCompactUSD(tr.usd)) (\(share)%)"
+        case .tokens:
+            let share = totalTokens > 0 ? Int((Double(tr.tokens) / Double(totalTokens) * 100).rounded()) : 0
+            return "\(formatCompactCount(tr.tokens)) (\(share)%)"
         case .cacheHit:
             return tr.cacheHitPct.map { formatCachePct($0) } ?? "—"
         }
@@ -576,12 +578,12 @@ struct AnalyticsPane: View {
 
     private func chipTooltip(for tr: AnalyticsToolReport) -> String {
         let lang = appLanguage.resolved
-        var parts = ["\(tr.tool.name): \(tr.lowerBound ? "≥" : "")\(formatUSD(tr.usd, exact: true))"]
-        parts.append(L10n.text("\(tr.requests.formatted()) reqs", zh: "\(tr.requests.formatted()) 次请求", lang: lang))
+        var parts = ["\(tr.tool.name): \(tr.hasPriceWarning ? "≥" : "")\(formatUSD(tr.usd, exact: true))"]
+        parts.append(L10n.text("\(tr.tokens.formatted()) tokens", zh: "\(tr.tokens.formatted()) 个 token", lang: lang))
         if let hit = tr.cacheHitPct {
             parts.append(L10n.text("\(formatCachePct(hit)) cache", zh: "缓存 \(formatCachePct(hit))", lang: lang))
         }
-        return parts.joined(separator: " · ")
+        return L10n.apiValueHelp(parts.joined(separator: " · "), unnamedTokens: tr.unnamedTokens, lang: lang)
     }
 
     private func cacheYScale(for points: [ReportCachePoint]) -> (domain: ClosedRange<Double>, ticks: [Double]) {
@@ -700,13 +702,7 @@ struct AnalyticsPane: View {
                         y: .value(store.selectedMetric.label, pt.value),
                         width: .ratio(barRatio)
                     )
-                    .foregroundStyle(
-                        LinearGradient(
-                            colors: pt.tool.barGradientColors,
-                            startPoint: .bottom,
-                            endPoint: .top
-                        )
-                    )
+                    .foregroundStyle(pt.barStyle)
                     .opacity(barOpacity)
                     .cornerRadius(barCornerRadius)
                 }
@@ -717,7 +713,10 @@ struct AnalyticsPane: View {
         .chartXAxis {
             let lang = appLanguage.resolved
             AxisMarks(values: .stride(by: .day, count: dayStride)) { value in
-                AxisValueLabel {
+                // Center the interior weeks so longer dates leave room for the last label.
+                let anchor: UnitPoint? = report.days != 30 || value.index == 0
+                    ? nil : (value.index == value.count - 1 ? .topTrailing : .top)
+                AxisValueLabel(anchor: anchor) {
                     if let d = value.as(Date.self) {
                         if report.days <= 7 {
                             Text(L10n.formatWeekday(d, lang: lang))
@@ -802,7 +801,7 @@ struct AnalyticsPane: View {
 
                     if let idx = store.hoveredDayIndex, dates.indices.contains(idx), plotRect.width > 0 {
                         let barX = (proxy.position(forX: dates[idx]) ?? 0) + plotRect.minX
-                        let calloutWidth: CGFloat = 188
+                        let calloutWidth: CGFloat = store.selectedMetric == .cacheHit ? 188 : 212
                         let placeLeft = (barX + calloutWidth + 12) > plotRect.maxX
                         let xPos = placeLeft
                             ? max(plotRect.minX + 2, barX - calloutWidth - 8)
@@ -843,25 +842,26 @@ struct AnalyticsPane: View {
         let isToday = Calendar.current.isDateInToday(date)
         let title = L10n.formatWeekdayMonthDay(date, lang: lang)
             + (isToday ? L10n.text(" · so far", zh: " · 截至目前", lang: lang) : "")
-        let dayUnpriced = activeToolReports.contains { $0.daily.unpricedRequests[dayIndex] > 0 }
-        let dayReqs = activeToolReports.reduce(0) { $0 + $1.daily.requests[dayIndex] }
+        let dayUnpriced = activeToolReports.contains { $0.daily.missingPriceRequests[dayIndex] > 0 }
+        let unnamedTokens = activeToolReports.reduce(0) { $0 + $1.daily.unnamedTokens[dayIndex] }
+        let dayTokens = activeToolReports.reduce(0) { $0 + $1.daily.tokens[dayIndex] }
 
         return VStack(alignment: .leading, spacing: 5) {
             Text(title)
                 .font(.caption.weight(.semibold))
                 .lineLimit(1)
 
-            if dayReqs == 0 {
+            if dayTokens == 0 {
                 Text(L10n.text("No usage", zh: "无用量", lang: lang))
                     .font(.caption2)
                     .foregroundStyle(.secondary)
             } else {
                 ForEach(activeToolReports, id: \.tool) { tr in
-                    let tReqs = tr.daily.requests[dayIndex]
+                    let tTokens = tr.daily.tokens[dayIndex]
                     let tUsd = tr.daily.usd[dayIndex]
                     let tIn = tr.daily.inputTokens[dayIndex]
                     let tCr = tr.daily.cacheReadTokens[dayIndex]
-                    let tUnp = tr.daily.unpricedRequests[dayIndex] > 0
+                    let tUnp = tr.daily.missingPriceRequests[dayIndex] > 0
                     HStack(spacing: 5) {
                         Circle()
                             .fill(tr.tool.brandColor)
@@ -870,8 +870,10 @@ struct AnalyticsPane: View {
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
                         Spacer(minLength: 4)
-                        Text(formatCalloutValue(usd: tUsd, reqs: tReqs, inp: tIn, cr: tCr, lowerBound: tUnp))
+                        Text(formatCalloutValue(usd: tUsd, tokens: tTokens, inp: tIn, cr: tCr, lowerBound: tUnp))
                             .monospacedDigit()
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.85)
                             .foregroundStyle(tUnp && store.selectedMetric == .apiValue ? Color(nsColor: .systemOrange) : .primary)
                     }
                     .font(.caption2)
@@ -890,12 +892,24 @@ struct AnalyticsPane: View {
                         )
                             .fontWeight(.semibold)
                         Spacer(minLength: 4)
-                        Text(formatCalloutValue(usd: sumUsd, reqs: dayReqs, inp: sumIn, cr: sumCr, lowerBound: dayUnpriced))
+                        Text(formatCalloutValue(usd: sumUsd, tokens: dayTokens, inp: sumIn, cr: sumCr, lowerBound: dayUnpriced))
                             .fontWeight(.semibold)
                             .monospacedDigit()
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.85)
                             .foregroundStyle(dayUnpriced && store.selectedMetric == .apiValue ? Color(nsColor: .systemOrange) : .primary)
                     }
                     .font(.caption2)
+                }
+                if store.selectedMetric == .apiValue && unnamedTokens > 0 {
+                    Text(L10n.text(
+                        "Antigravity omitted the model name.\n\(unnamedTokens.formatted()) tokens excluded.",
+                        zh: "Antigravity 未记录模型名\n\(unnamedTokens.formatted()) 个 token 未计价",
+                        lang: lang
+                    ))
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
                 }
             }
         }
@@ -911,12 +925,12 @@ struct AnalyticsPane: View {
         .shadow(color: Color.black.opacity(0.12), radius: 6, y: 2)
     }
 
-    private func formatCalloutValue(usd: Double, reqs: Int, inp: Int, cr: Int, lowerBound: Bool) -> String {
+    private func formatCalloutValue(usd: Double, tokens: Int, inp: Int, cr: Int, lowerBound: Bool) -> String {
         switch store.selectedMetric {
         case .apiValue:
             return "\(lowerBound ? "≥" : "")\(formatUSD(usd, exact: true))"
-        case .requests:
-            return reqs.formatted()
+        case .tokens:
+            return tokens.formatted()
         case .cacheHit:
             return inp > 0 ? formatCachePct(Double(cr) / Double(inp) * 100.0) : "—"
         }
@@ -925,7 +939,7 @@ struct AnalyticsPane: View {
     private func formatAxisValue(_ num: Double) -> String {
         switch store.selectedMetric {
         case .apiValue: formatCompactUSD(num)
-        case .requests: formatCompactCount(Int(num.rounded()))
+        case .tokens: formatCompactCount(Int(num.rounded()))
         case .cacheHit: "\(Int(num.rounded()))%"
         }
     }
@@ -964,7 +978,7 @@ struct AnalyticsPane: View {
                 Grid(alignment: .leading, horizontalSpacing: 8, verticalSpacing: 6) {
                     GridRow {
                         Text(L10n.text("Model", zh: "模型", lang: lang))
-                        Text(L10n.text("Reqs", zh: "请求", lang: lang))
+                        Text(L10n.text("Tokens", zh: "Token 数", lang: lang))
                             .gridColumnAlignment(.trailing)
                         Text(L10n.text("Cache", zh: "缓存", lang: lang))
                             .gridColumnAlignment(.trailing)
@@ -978,20 +992,26 @@ struct AnalyticsPane: View {
 
                     ForEach(visibleRows) { row in
                         let sharePct = Int((row.share * 100).rounded())
-                        let rowHelp = row.isUnpriced
-                            ? L10n.text(
-                                "\(row.model) (\(row.tool.name)) · \(row.requests.formatted()) reqs · unpriced (right-click to ignore)",
-                                zh: "\(row.model)（\(row.tool.name)）· \(row.requests.formatted()) 次请求 · 未定价（右键可忽略）",
+                        let modelName = row.model == PricingCatalog.unknownAgyModel
+                            ? L10n.text("Unknown model", zh: "未记录模型", lang: lang) : row.model
+                        let rowHelp = if row.model == PricingCatalog.unknownAgyModel {
+                            L10n.apiValueHelp(modelName, unnamedTokens: row.tokens, lang: lang)
+                        } else if row.missingPrice {
+                            L10n.text(
+                                "\(modelName) (\(row.tool.name)) · \(row.tokens.formatted()) tokens · unpriced (right-click to ignore)",
+                                zh: "\(modelName)（\(row.tool.name)）· \(row.tokens.formatted()) 个 token · 未定价（右键可忽略）",
                                 lang: lang
                             )
-                            : L10n.text(
-                                "\(row.model) (\(row.tool.name)) · \(row.requests.formatted()) reqs · \(formatUSD(row.usd ?? 0, exact: true)) (\(sharePct)%)",
-                                zh: "\(row.model)（\(row.tool.name)）· \(row.requests.formatted()) 次请求 · \(formatUSD(row.usd ?? 0, exact: true))（\(sharePct)%）",
+                        } else {
+                            L10n.text(
+                                "\(modelName) (\(row.tool.name)) · \(row.tokens.formatted()) tokens · \(formatUSD(row.usd ?? 0, exact: true)) (\(sharePct)%)",
+                                zh: "\(modelName)（\(row.tool.name)）· \(row.tokens.formatted()) 个 token · \(formatUSD(row.usd ?? 0, exact: true))（\(sharePct)%）",
                                 lang: lang
                             )
+                        }
                         GridRow {
                             HStack(spacing: 5) {
-                                if row.isUnpriced {
+                                if row.missingPrice {
                                     Image(systemName: "exclamationmark.triangle.fill")
                                         .font(.system(size: 9))
                                         .foregroundStyle(Color(nsColor: .systemOrange))
@@ -1000,16 +1020,17 @@ struct AnalyticsPane: View {
                                         .fill(row.tool.brandColor)
                                         .frame(width: 6, height: 6)
                                 }
-                                Text(row.model)
+                                Text(modelName)
                                     .font(.system(.caption, design: .monospaced))
                                     .lineLimit(1)
                                     .truncationMode(.middle)
                             }
                             .frame(maxWidth: .infinity, alignment: .leading)
 
-                            Text(formatCompactCount(row.requests))
+                            Text(formatCompactCount(row.tokens))
                                 .font(.caption)
                                 .monospacedDigit()
+                                .lineLimit(1)
                                 .foregroundStyle(.secondary)
 
                             Text(row.cacheHitPct.map { formatCachePct($0) } ?? "—")
@@ -1021,16 +1042,18 @@ struct AnalyticsPane: View {
                                 Text(formatUSD(usd, exact: usd < 100))
                                     .font(.caption.weight(.medium))
                                     .monospacedDigit()
-                            } else {
+                            } else if row.missingPrice {
                                 Text(L10n.text("unpriced", zh: "未定价", lang: lang))
                                     .font(.caption2)
                                     .foregroundStyle(Color(nsColor: .systemOrange))
+                            } else {
+                                Text("—").font(.caption).foregroundStyle(.secondary)
                             }
                         }
                         .help(rowHelp)
                         .contextMenu {
-                            if row.isUnpriced {
-                                Button(L10n.text("Ignore \"\(row.model)\"", zh: "忽略“\(row.model)”", lang: lang)) {
+                            if row.missingPrice {
+                                Button(L10n.text("Ignore \"\(modelName)\"", zh: "忽略“\(modelName)”", lang: lang)) {
                                     store.ignoreModel(row.model)
                                 }
                             }
@@ -1067,6 +1090,10 @@ struct AnalyticsPane: View {
 
     private func metaSection(report: AnalyticsReport) -> some View {
         let lang = appLanguage.resolved
+        let notice = UnpricedNotice(
+            items: activeToolReports.flatMap { tr in tr.unpriced.filter(\.hasModelName).map { (tr.tool, $0) } },
+            lang: lang
+        )
         let scanErrors = activeToolReports.compactMap { t -> String? in
             guard let err = t.error, !err.isEmpty else { return nil }
             return "\(t.tool.name): \(err)"
@@ -1101,43 +1128,39 @@ struct AnalyticsPane: View {
                 )
             }
 
-            if !activeUnpricedModels.isEmpty {
+            if !notice.items.isEmpty {
                 HStack(spacing: 6) {
                     HStack(spacing: 4) {
                         Image(systemName: "exclamationmark.triangle.fill")
                             .font(.system(size: 9))
                             .foregroundStyle(Color(nsColor: .systemOrange))
-                        Text(L10n.text("\(activeUnpricedModels.count) unpriced", zh: "\(activeUnpricedModels.count) 个未定价", lang: lang))
+                        Text(notice.title)
                             .font(.caption2.weight(.semibold))
                             .foregroundStyle(Color(nsColor: .systemOrange))
                     }
-                    .help(
-                        L10n.text(
-                            "Usually a newly released model not yet in LiteLLM / models.dev. Click Update, or set a price in prices.json.",
-                            zh: "通常是刚发布、尚未被 LiteLLM / models.dev 收录的新模型。可点击「更新」，或在 prices.json 中自定义价格。",
-                            lang: lang
-                        )
-                    )
+                    .help(notice.tooltip)
                     Spacer(minLength: 4)
-                    Button(action: onUpdateCatalog) {
-                        HStack(spacing: 3) {
-                            if usageStore.isUpdatingPrices {
-                                ProgressView()
-                                    .controlSize(.mini)
+                    if !notice.editableModels.isEmpty {
+                        Button(action: onUpdateCatalog) {
+                            HStack(spacing: 3) {
+                                if usageStore.isUpdatingPrices {
+                                    ProgressView()
+                                        .controlSize(.mini)
+                                }
+                                Text(L10n.text("Update", zh: "更新", lang: lang))
                             }
-                            Text(L10n.text("Update", zh: "更新", lang: lang))
                         }
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.mini)
-                    .disabled(usageStore.isUpdatingPrices)
-                    .help(L10n.text("Update pricing catalog from LiteLLM / models.dev", zh: "从 LiteLLM / models.dev 更新模型价格目录", lang: lang))
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                        .disabled(usageStore.isUpdatingPrices)
+                        .help(L10n.text("Update pricing catalog from LiteLLM / models.dev", zh: "从 LiteLLM / models.dev 更新模型价格目录", lang: lang))
 
-                    Button(L10n.text("Edit prices.json", zh: "编辑 prices.json", lang: lang)) {
-                        store.editPrices(for: activeUnpricedModels)
+                        Button(L10n.text("Edit prices.json", zh: "编辑 prices.json", lang: lang)) {
+                            store.editPrices(for: notice.editableModels)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
                     }
-                    .buttonStyle(.bordered)
-                    .controlSize(.mini)
                 }
                 .padding(.horizontal, 9)
                 .padding(.vertical, 6)
@@ -1250,7 +1273,7 @@ struct AnalyticsPane: View {
                     .font(.callout.weight(.medium))
             }
             if store.isCurrentSlowLoading && store.selectedTimeframe != .week {
-                Text(L10n.text("First scan indexes older logs; later opens are instant.", zh: "首次扫描会索引历史日志，之后打开将瞬间加载。", lang: lang))
+                Text(L10n.text("Indexing older logs for the first time can take a while.", zh: "首次为历史日志建立索引可能需要一些时间。", lang: lang))
                     .font(.caption2)
                     .foregroundStyle(.secondary)
             }

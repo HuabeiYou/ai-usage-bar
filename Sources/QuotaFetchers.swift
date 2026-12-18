@@ -22,7 +22,6 @@ enum QuotaFetchError: Error, LocalizedError {
 
 private let cliTimeoutSecs = 45
 private let resetWarnDaysDefault = 3
-private let defaultCostDays = 7
 
 private let codexRequestsBytes = Array("""
 {"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"ai-usage","version":"0.1"}}}
@@ -1117,33 +1116,52 @@ enum AgyFetcher {
 // MARK: - Top-Level Usage Service
 
 enum UsageService {
-    private struct ToolFetchResult: Sendable {
-        var usage: ToolUsage
-        let rawEvents: [UsageEventRecord]?
+    struct WeeklyScan: Sendable {
+        let report: AnalyticsReport
+        let scans: [UsageTool: LogScanner.ToolScan]
+        let userCfg: UserPricingConfig
+        let cache: CatalogCache
+
+        func updatedReport(using latest: CatalogCache, force: Bool, config: BackendConfig) -> AnalyticsReport? {
+            // A 304 or a failed sync can change the catalog status without changing any prices.
+            guard force || latest.fetchedAt != cache.fetchedAt || latest.source != cache.source ||
+                    latest.lastError != cache.lastError || latest.models != cache.models else { return nil }
+            return LogScanner.summarizeAnalytics(
+                days: report.days, now: report.generatedAt, config: config,
+                userCfg: userCfg, cache: latest, scans: scans
+            )
+        }
     }
 
-    private static func fetchOneTool(
-        _ tool: UsageTool,
-        costDays: Int,
-        retentionDays: Int?,
-        cutoffTs: Double?,
-        config: BackendConfig
-    ) -> ToolFetchResult {
+    // Keep local analytics independent of network latency and quota CLI timeouts.
+    static func scanWeek(config: BackendConfig = .standard, now: Date = Date()) async -> WeeklyScan {
+        let days = ReportTimeframe.week.rawValue
+        let cutoff = localWindowStart(days: days, now: now).timeIntervalSince1970
+        let userCfg = PricingCatalog.loadUserPrices(config: config)
+        let scans = await withTaskGroup(of: (UsageTool, LogScanner.ToolScan).self) { group in
+            for tool in UsageTool.allCases {
+                group.addTask(priority: .utility) {
+                    let scan = LogScanner.scanTool(
+                        tool, cutoffTs: cutoff, retentionDays: userCfg.historyRetentionDays, config: config
+                    )
+                    return (tool, scan)
+                }
+            }
+            var byTool: [UsageTool: LogScanner.ToolScan] = [:]
+            for await (tool, scan) in group { byTool[tool] = scan }
+            return byTool
+        }
+        let cache = PricingCatalog.loadCatalogCache(config: config)
+        let report = LogScanner.summarizeAnalytics(
+            days: days, now: now, config: config, userCfg: userCfg, cache: cache, scans: scans
+        )
+        return WeeklyScan(report: report, scans: scans, userCfg: userCfg, cache: cache)
+    }
+
+    private static func fetchQuota(_ tool: UsageTool) -> ToolUsage {
         var plan: String? = nil
-        var rawEvents: [UsageEventRecord]? = nil
         var resetCredits: [ResetCredit] = []
         var status: ToolStatus = .error
-
-        if let cutoffTs {
-            switch tool {
-            case .codex:
-                rawEvents = LogScanner.scanCodexEvents(cutoffTs: cutoffTs, retentionDays: retentionDays, config: config)
-            case .claude:
-                rawEvents = LogScanner.scanClaudeEvents(cutoffTs: cutoffTs, retentionDays: retentionDays, config: config)
-            case .agy:
-                rawEvents = LogScanner.scanAgyEvents(cutoffTs: cutoffTs, retentionDays: retentionDays, config: config)
-            }
-        }
 
         do {
             guard let executable = RuntimeEnvironment.findExecutable(tool.rawValue) else {
@@ -1168,141 +1186,78 @@ enum UsageService {
             }
 
             if !windows.isEmpty {
-                return ToolFetchResult(
-                    usage: ToolUsage(
-                        tool: tool,
-                        status: .ok,
-                        plan: plan,
-                        apiCost: nil,
-                        windows: windows,
-                        error: nil,
-                        resetCredits: resetCredits
-                    ),
-                    rawEvents: rawEvents
-                )
-            }
-            return ToolFetchResult(
-                usage: ToolUsage(
+                return ToolUsage(
                     tool: tool,
-                    status: .error,
+                    status: .ok,
                     plan: plan,
                     apiCost: nil,
-                    windows: [],
-                    error: "no usage windows",
+                    windows: windows,
+                    error: nil,
                     resetCredits: resetCredits
-                ),
-                rawEvents: rawEvents
+                )
+            }
+            return ToolUsage(
+                tool: tool,
+                status: .error,
+                plan: plan,
+                apiCost: nil,
+                windows: [],
+                error: "no usage windows",
+                resetCredits: resetCredits
             )
         } catch QuotaFetchError.notInstalled(let name) {
             status = .notInstalled
-            return ToolFetchResult(
-                usage: ToolUsage(tool: tool, status: status, plan: plan, windows: [], error: "\(name) not found", resetCredits: resetCredits),
-                rawEvents: rawEvents
-            )
+            return ToolUsage(tool: tool, status: status, plan: plan, windows: [], error: "\(name) not found", resetCredits: resetCredits)
         } catch QuotaFetchError.notLoggedIn(let msg) {
             status = .notLoggedIn
-            return ToolFetchResult(
-                usage: ToolUsage(tool: tool, status: status, plan: plan, windows: [], error: sanitizeError(msg), resetCredits: resetCredits),
-                rawEvents: rawEvents
-            )
+            return ToolUsage(tool: tool, status: status, plan: plan, windows: [], error: sanitizeError(msg), resetCredits: resetCredits)
         } catch let err {
             let reason = err.localizedDescription
             if matchesNotLoggedIn(reason) {
                 status = .notLoggedIn
             }
-            return ToolFetchResult(
-                usage: ToolUsage(tool: tool, status: status, plan: plan, windows: [], error: sanitizeError(reason), resetCredits: resetCredits),
-                rawEvents: rawEvents
-            )
+            return ToolUsage(tool: tool, status: status, plan: plan, windows: [], error: sanitizeError(reason), resetCredits: resetCredits)
         }
     }
 
     static func fetchUsageReport(
-        costDays: Int = defaultCostDays,
+        scan: Task<WeeklyScan, Never>,
         updatePrices: Bool = false,
         offline: Bool = false,
         config: BackendConfig = .standard
-    ) async -> UsageReport {
-        let now = Date()
-        let userCfg = PricingCatalog.loadUserPrices(config: config)
-        let retentionDays = costDays > 0 ? userCfg.historyRetentionDays : nil
-        let cutoffTs: Double? = costDays > 0 ? localWindowStart(days: costDays, now: now).timeIntervalSince1970 : nil
-
-        let results: [ToolFetchResult] = await withTaskGroup(of: (Int, ToolFetchResult).self) { group in
+    ) async -> (usage: UsageReport, repriced: AnalyticsReport?) {
+        var toolUsages = await withTaskGroup(of: (Int, ToolUsage).self) { group in
             for (idx, tool) in UsageTool.allCases.enumerated() {
-                group.addTask(priority: .utility) {
-                    let res = fetchOneTool(tool, costDays: costDays, retentionDays: retentionDays, cutoffTs: cutoffTs, config: config)
-                    return (idx, res)
-                }
+                group.addTask(priority: .utility) { (idx, fetchQuota(tool)) }
             }
-            var ordered = Array<ToolFetchResult?>(repeating: nil, count: UsageTool.allCases.count)
-            for await (idx, res) in group {
-                ordered[idx] = res
-            }
+            var ordered = Array<ToolUsage?>(repeating: nil, count: UsageTool.allCases.count)
+            for await (idx, usage) in group { ordered[idx] = usage }
             return ordered.compactMap { $0 }
         }
 
-        var toolUsages = results.map(\.usage)
-        let rawByIndex = results.map(\.rawEvents)
-
-        var cache = PricingCatalog.loadCatalogCache(config: config)
-        var catalog = PricingCatalog.buildEffectiveCatalog(cache: cache, userCfg: userCfg)
-
-        func runPricing(with effective: [String: PricingEntry]) -> Set<String> {
-            var unpricedSet = Set<String>()
-            for idx in toolUsages.indices {
-                let isAnth = toolUsages[idx].tool == .claude
-                let cost = PricingCatalog.priceUsageRecords(
-                    days: costDays,
-                    records: rawByIndex[idx],
-                    catalog: effective,
-                    userCfg: userCfg,
-                    isAnthropic: isAnth,
-                    now: now
-                )
-                toolUsages[idx].apiCost = cost
-                if let cost {
-                    for item in cost.unpricedList {
-                        unpricedSet.insert(item.model)
-                    }
-                }
-            }
-            return unpricedSet
-        }
-
+        let local = await scan.value
+        let unpricedModels = Set(local.report.tools.flatMap(\.unpriced).filter(\.hasModelName).map(\.model))
         let envOffline = ProcessInfo.processInfo.environment["AI_USAGE_OFFLINE"]?.lowercased()
         let isOffline = offline || envOffline == "1" || envOffline == "true" || envOffline == "yes"
-
-        let unpricedModels = costDays > 0 ? runPricing(with: catalog) : Set<String>()
-        var updateVerified = false
-        if costDays > 0 || updatePrices {
-            let syncRes = await PricingCatalog.syncCatalog(
-                unpricedModels: unpricedModels,
-                userCfg: userCfg,
-                force: updatePrices,
-                offline: isOffline,
-                config: config
+        let (cache, verified) = await PricingCatalog.syncCatalog(
+            unpricedModels: unpricedModels, userCfg: local.userCfg, force: updatePrices,
+            offline: isOffline, config: config
+        )
+        let catalog = PricingCatalog.buildEffectiveCatalog(cache: cache, userCfg: local.userCfg)
+        for idx in toolUsages.indices {
+            let tool = toolUsages[idx].tool
+            toolUsages[idx].apiCost = PricingCatalog.priceUsageRecords(
+                days: local.report.days, records: local.scans[tool]?.records, catalog: catalog,
+                userCfg: local.userCfg, isAnthropic: tool == .claude, now: local.report.generatedAt
             )
-            cache = syncRes.cache
-            updateVerified = syncRes.verified
-            if costDays > 0 {
-                catalog = PricingCatalog.buildEffectiveCatalog(cache: cache, userCfg: userCfg)
-                _ = runPricing(with: catalog)
-            }
         }
-
         let pricing = PricingCatalog.pricingMetadata(
-            cache: cache,
-            userCfg: userCfg,
-            updateVerified: updateVerified,
-            config: config
+            cache: cache, userCfg: local.userCfg, updateVerified: verified, config: config
         )
-        return UsageReport(
-            generatedAt: Date(),
-            resetWarnDays: resetWarnDaysDefault,
-            tools: toolUsages,
-            pricing: pricing
+        let usage = UsageReport(
+            generatedAt: Date(), resetWarnDays: resetWarnDaysDefault, tools: toolUsages, pricing: pricing
         )
+        return (usage, local.updatedReport(using: cache, force: updatePrices, config: config))
     }
 
     static func fetchAnalyticsReport(

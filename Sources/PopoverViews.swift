@@ -707,6 +707,42 @@ struct UsageRow: View {
     }
 }
 
+struct UnpricedNotice {
+    let items: [(tool: UsageTool, item: UnpricedModel)]
+    let lang: ResolvedLanguage
+
+    var editableModels: [String] {
+        var seen = Set<String>()
+        return items.compactMap { entry in
+            let model = entry.item.model
+            return seen.insert(model).inserted ? model : nil
+        }
+    }
+
+    var title: String {
+        let count = editableModels.count
+        let noun = count == 1 ? "model" : "models"
+        return L10n.text("\(count) \(noun) unpriced", zh: "\(count) 个模型未定价", lang: lang)
+    }
+
+    var tooltip: String {
+        var lines = [L10n.text("These tokens count toward usage but have no API value estimate.", zh: "以下 token 已计入用量，未计入等效 API 价值。", lang: lang)]
+        for (tool, item) in items {
+            lines.append(L10n.text(
+                "\(item.model) (\(tool.name)) · \(item.tokens.formatted()) tokens",
+                zh: "\(item.model)（\(tool.name)）· \(item.tokens.formatted()) 个 token",
+                lang: lang
+            ))
+        }
+        lines.append(L10n.text(
+            "Update the catalog or set a price in prices.json.",
+            zh: "可更新价格目录或在 prices.json 中设置价格。",
+            lang: lang
+        ))
+        return lines.joined(separator: "\n")
+    }
+}
+
 struct PricingWarningBanner: View {
     @Environment(\.appLanguage) private var appLanguage
     let summary: ApiCostSummary?
@@ -717,47 +753,19 @@ struct PricingWarningBanner: View {
     let onUpdateCatalog: () -> Void
     let onEditPrices: ([String]) -> Void
 
-    private var unpricedList: [(tool: UsageTool, item: UnpricedModel)] { summary?.unpriced ?? [] }
+    private var unpricedList: [(tool: UsageTool, item: UnpricedModel)] { summary?.missingPrices ?? [] }
     private var hasUnpriced: Bool { !unpricedList.isEmpty }
     private var hasSyncError: Bool { !(pricing?.lastError?.isEmpty ?? true) }
     private var catalogIsVeryStale: Bool { (pricing?.ageHours ?? 0) > 168 }
-    private var showSyncErrorInUsage: Bool { hasSyncError && (hasUnpriced || catalogIsVeryStale) }
+    private var showSyncErrorInUsage: Bool {
+        hasSyncError && (catalogIsVeryStale || hasUnpriced)
+    }
     private var configErrors: [String] { pricing?.configErrors ?? [] }
     private var shouldShow: Bool { hasUnpriced || showSyncErrorInUsage || !configErrors.isEmpty || priceActionError != nil }
 
-    private var uniqueUnpricedModels: [String] {
-        var seen = Set<String>()
-        return unpricedList.compactMap { entry in
-            seen.insert(entry.item.model).inserted ? entry.item.model : nil
-        }
-    }
-
-    private var unpricedTooltip: String {
-        let lang = appLanguage.resolved
-        var lines = [L10n.text("Unpriced models (excluded from total):", zh: "未定价模型（未计入总金额）：", lang: lang)]
-        for entry in unpricedList {
-            let reqStr = entry.item.requests.formatted()
-            lines.append(
-                L10n.text(
-                    "⚠ \(entry.item.model) (\(entry.tool.name), \(reqStr) reqs)",
-                    zh: "⚠ \(entry.item.model)（\(entry.tool.name)，\(reqStr) 次请求）",
-                    lang: lang
-                )
-            )
-        }
-        lines.append(
-            L10n.text(
-                "Usually a newly released model not yet in LiteLLM / models.dev. Click Update, set a price in prices.json, or right-click in Analytics to ignore.",
-                zh: "通常是刚发布、尚未被 LiteLLM / models.dev 收录的新模型。可点击「更新」、在 prices.json 中自定义，或在「统计」页右键忽略。",
-                lang: lang
-            )
-        )
-        return lines.joined(separator: "\n")
-    }
-
     private var firstErrorLine: String? {
         let lang = appLanguage.resolved
-        if let err = pricing?.lastError, !err.isEmpty {
+        if showSyncErrorInUsage, let err = pricing?.lastError, !err.isEmpty {
             return L10n.text("Catalog sync failed: \(err)", zh: "价格目录同步失败：\(err)", lang: lang)
         }
         if let err = configErrors.first { return err }
@@ -768,22 +776,22 @@ struct PricingWarningBanner: View {
     var body: some View {
         let lang = appLanguage.resolved
         if shouldShow {
+            let notice = UnpricedNotice(items: unpricedList, lang: lang)
+            let editableModels = notice.editableModels
             VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: 6) {
                     if hasUnpriced {
-                        let count = uniqueUnpricedModels.count
-                        let noun = count == 1 ? "model" : "models"
                         HStack(spacing: 4) {
                             Image(systemName: "exclamationmark.triangle.fill")
                                 .font(.system(size: 9))
                                 .foregroundStyle(Color(nsColor: .systemOrange))
-                            Text(L10n.text("\(count) \(noun) unpriced", zh: "\(count) 个模型未定价", lang: lang))
+                            Text(notice.title)
                                 .font(.caption2.weight(.semibold))
                                 .foregroundStyle(.primary)
                                 .lineLimit(1)
                         }
-                        .help(unpricedTooltip)
-                    } else if hasSyncError {
+                        .help(notice.tooltip)
+                    } else if showSyncErrorInUsage {
                         Text(L10n.text("Catalog sync failed", zh: "价格目录同步失败", lang: lang))
                             .font(.caption2.weight(.medium))
                             .foregroundStyle(Color(nsColor: .systemRed))
@@ -795,7 +803,7 @@ struct PricingWarningBanner: View {
 
                     Spacer(minLength: 4)
 
-                    if hasUnpriced || hasSyncError {
+                    if !editableModels.isEmpty || showSyncErrorInUsage {
                         Button(action: onUpdateCatalog) {
                             HStack(spacing: 3) {
                                 if isUpdatingPrices {
@@ -811,15 +819,15 @@ struct PricingWarningBanner: View {
                         .help(L10n.text("Update pricing catalog from LiteLLM / models.dev", zh: "从 LiteLLM / models.dev 更新模型价格目录", lang: lang))
                     }
 
-                    if justUpdatedCatalog && hasUnpriced {
+                    if justUpdatedCatalog && !editableModels.isEmpty {
                         Button(L10n.text("Edit prices.json", zh: "编辑 prices.json", lang: lang)) {
-                            onEditPrices(uniqueUnpricedModels)
+                            onEditPrices(editableModels)
                         }
                         .buttonStyle(.borderedProminent)
                         .controlSize(.mini)
                     } else {
                         Button(L10n.text("Edit prices.json", zh: "编辑 prices.json", lang: lang)) {
-                            onEditPrices(uniqueUnpricedModels)
+                            onEditPrices(editableModels)
                         }
                         .buttonStyle(.bordered)
                         .controlSize(.mini)
