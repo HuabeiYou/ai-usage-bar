@@ -75,6 +75,12 @@ private struct ReportBarPoint: Identifiable {
     let date: Date
     let tool: UsageTool
     let value: Double
+
+    var barStyle: AnyShapeStyle {
+        // Keep short Antigravity segments from looking like two stacked series.
+        if tool == .agy { return AnyShapeStyle(tool.brandColor) }
+        return AnyShapeStyle(LinearGradient(colors: tool.barGradientColors, startPoint: .bottom, endPoint: .top))
+    }
 }
 
 private struct ReportCachePoint: Identifiable {
@@ -696,13 +702,7 @@ struct AnalyticsPane: View {
                         y: .value(store.selectedMetric.label, pt.value),
                         width: .ratio(barRatio)
                     )
-                    .foregroundStyle(
-                        LinearGradient(
-                            colors: pt.tool.barGradientColors,
-                            startPoint: .bottom,
-                            endPoint: .top
-                        )
-                    )
+                    .foregroundStyle(pt.barStyle)
                     .opacity(barOpacity)
                     .cornerRadius(barCornerRadius)
                 }
