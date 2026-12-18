@@ -20,7 +20,7 @@ Built in **100% pure Swift 6** (macOS 14+, zero Xcode project, zero SwiftPM pack
 - **Quota-Reactive Chibi Avatars (Optional)**: 12 custom MIT-licensed character states (`Happy`, `Busy`, `Dizzy`, `Depleted`) that reflect each tool's remaining quota at a glance — or toggle **Character avatars** off in Settings for a minimal, compact layout.
 - **English & Simplified Chinese UI**: Automatically follows your macOS system language, with instant live switching (`System` / `English` / `简体中文`) in Settings.
 - **Quota Notifications**: Optional native macOS alerts (off by default, deduplicated once per reset cycle) for low quota (`≤10%` or depleted), quota resets after hitting `0%`, and expiring Codex free-reset credits.
-- **Built-in Analytics (7d / 30d / 90d)**: Estimates equivalent API value, request counts, cache hit rates (with dynamic Y-axis), and per-model breakdowns — indexed incrementally in local SQLite (`~/.local/share/ai-usage/usage.sqlite`) so history survives vendor CLI log pruning.
+- **Built-in Analytics (7d / 30d / 90d)**: See API-equivalent value, total tokens, cache hit rates and per-model breakdowns. Local SQLite indexing (`~/.local/share/ai-usage/usage.sqlite`) preserves history when a CLI prunes its logs.
 - **Automatic Pricing Catalog**: Syncs model pricing from LiteLLM and `models.dev` with ETag caching, with local overrides in `~/.config/ai-usage/prices.json`.
 - **Keyboard Shortcuts**: `⌘R` refresh, `⌘,` settings, `⌘1`/`⌘2`/`⌘3` switch 7d/30d/90d in Analytics, `Esc` / `⌘[` return to Usage, `⌘W` close, `⌘Q` quit. Drag the popover to detach it as a floating window.
 
@@ -80,6 +80,10 @@ Analytics are computed strictly offline from your local session logs (`~/.codex/
 
 ## FAQ
 
+- **What does Tokens include?**
+  Input plus output. Cache reads and writes count once as input. Reasoning already included in output counts once. Hover over the total to see the split, or select **Tokens** to rank models by volume. Unpriced usage, including Antigravity steps with no model name, counts toward tokens and is excluded from the API value estimate.
+- **Why did my historical totals change after upgrading?**
+  The app rechecks available Codex and Antigravity logs in the selected period. It counts Codex compactions even when the running counter does not change, and counts a response and its matching counter only once. Older entries whose logs have been removed remain in the index, but missing usage in those files cannot be recovered.
 - **Why is a newly released model shown as "unpriced" (or slightly off)?**  
   Equivalent API value is calculated from the public LiteLLM and `models.dev` catalogs. When a brand-new model launches, upstream catalogs can lag briefly — click **Update** to refresh the catalog, or add custom prices/aliases in `~/.config/ai-usage/prices.json`.
 - **Why doesn't my history go back further than a few weeks on first install?**  
@@ -94,6 +98,8 @@ Settings are managed from the in-app **Settings** pop-up (`⌘,`) and stored loc
 - `~/.config/ai-usage/settings.json` — interface language, menu bar display mode, optional character avatars toggle, notification preferences, and local history retention (`Forever` by default).
 - `~/.config/ai-usage/prices.json` — optional custom model prices, aliases, and ignored models.
 - `~/.local/share/ai-usage/usage.sqlite` — local incremental log index.
+
+Run `./Tests/run.sh` on macOS to check the parsers, token totals and incremental indexing using temporary fixtures.
 
 ## Packaging a Release
 

@@ -1262,7 +1262,7 @@ enum UsageService {
                 )
                 toolUsages[idx].apiCost = cost
                 if let cost {
-                    for item in cost.unpricedList {
+                    for item in cost.unpricedList where item.model != PricingCatalog.unknownAgyModel {
                         unpricedSet.insert(item.model)
                     }
                 }

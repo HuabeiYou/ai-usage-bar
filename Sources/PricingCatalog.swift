@@ -338,6 +338,7 @@ enum PricingCatalog {
     static let fetchTotalBudgetSecs: Double = 10.0
     static let userAgent = "ai-usage/1.0"
     static let defaultIgnoredModels: Set<String> = ["<synthetic>", "codex-auto-review"]
+    static let unknownAgyModel = "<unknown-agy-model>"
 
     private static let safeSuffixRegex = try! NSRegularExpression(
         pattern: #"^(?:-(?:\d{8}|\d{4}-\d{2}-\d{2}|latest|low|medium|high|xhigh|max|minimal|thinking|tiered))+$"#
@@ -1686,6 +1687,9 @@ enum PricingCatalog {
         if ignored.contains(key) {
             return ResolvedModel(status: .ignored, key: nil, entry: nil)
         }
+        if key == unknownAgyModel {
+            return ResolvedModel(status: .unpriced, key: key, entry: nil)
+        }
 
         let direct = resolveNormalizedKey(key, catalog: catalog, userCfg: userCfg, ignored: ignored)
         if direct.status != .unpriced {
@@ -1813,6 +1817,7 @@ enum PricingCatalog {
             var usd: Double = 0.0
             var reqs: Int = 0
             var inTok: Int = 0
+            var outTok: Int = 0
             var crTok: Int = 0
         }
         struct UnpricedAcc {
@@ -1822,7 +1827,9 @@ enum PricingCatalog {
 
         var perModel: [String: ModelAcc] = [:]
         var unpriced: [String: UnpricedAcc] = [:]
+        var totalReqs = 0
         var totalInTok = 0
+        var totalOutTok = 0
         var totalCrTok = 0
         var resolveCache: [String: ResolvedModel] = [:]
 
@@ -1847,14 +1854,16 @@ enum PricingCatalog {
             let nCw1h = max(0, rec.cw1h)
             let nOut = max(0, rec.out)
             let recIn = nInp + nCr + nCw + nCw5m + nCw1h
+            totalReqs += 1
             totalInTok += recIn
+            totalOutTok += nOut
             totalCrTok += nCr
 
             guard let key = resolved.key else { continue }
             if resolved.status == .unpriced {
                 var u = unpriced[key] ?? UnpricedAcc()
                 u.reqs += 1
-                u.tokens += pTok + nOut
+                u.tokens += recIn + nOut
                 unpriced[key] = u
                 continue
             }
@@ -1875,17 +1884,16 @@ enum PricingCatalog {
             acc.usd += usd
             acc.reqs += 1
             acc.inTok += recIn
+            acc.outTok += nOut
             acc.crTok += nCr
             perModel[key] = acc
         }
 
         var models: [ModelCost] = []
         var totalUsd = 0.0
-        var totalReqs = 0
         for (model, stats) in perModel.sorted(by: { $0.value.usd > $1.value.usd }) {
-            if stats.usd <= 0 && !(catalog[model]?.free ?? false) { continue }
+            if stats.inTok + stats.outTok == 0 && !(catalog[model]?.free ?? false) { continue }
             totalUsd += stats.usd
-            totalReqs += stats.reqs
             let hitPct = stats.inTok > 0
                 ? roundHalfToEven(100.0 * Double(stats.crTok) / Double(stats.inTok), places: 1)
                 : nil
@@ -1893,12 +1901,13 @@ enum PricingCatalog {
                 model: model,
                 usd: roundHalfToEven(stats.usd, places: 2),
                 requests: stats.reqs,
+                tokens: stats.inTok + stats.outTok,
                 cacheHitPct: hitPct
             ))
         }
 
         let unpricedList = unpriced
-            .sorted { ($0.value.reqs != $1.value.reqs) ? ($0.value.reqs > $1.value.reqs) : ($0.key < $1.key) }
+            .sorted { ($0.value.tokens != $1.value.tokens) ? ($0.value.tokens > $1.value.tokens) : ($0.key < $1.key) }
             .map { UnpricedModel(model: $0.key, requests: $0.value.reqs, tokens: $0.value.tokens, status: "unknown") }
 
         let toolHitPct = totalInTok > 0
@@ -1909,6 +1918,7 @@ enum PricingCatalog {
             days: days,
             usd: roundHalfToEven(totalUsd, places: 2),
             requests: totalReqs,
+            tokens: totalInTok + totalOutTok,
             inputTokens: totalInTok,
             cacheReadTokens: totalCrTok,
             cacheHitPct: toolHitPct,

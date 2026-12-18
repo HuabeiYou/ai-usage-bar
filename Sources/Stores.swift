@@ -379,7 +379,7 @@ final class ReportStore: ObservableObject {
     init() {
         self.selectedTimeframe = .week
         let savedMetric = UserDefaults.standard.string(forKey: Self.metricKey) ?? ""
-        self.selectedMetric = ReportMetric(rawValue: savedMetric) ?? .apiValue
+        self.selectedMetric = ReportMetric(savedValue: savedMetric)
     }
 
     var currentReport: AnalyticsReport? {

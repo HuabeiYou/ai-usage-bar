@@ -249,9 +249,11 @@ private func findAgyTranscriptFiles(config: BackendConfig) -> [String] {
 enum LogScanner {
     private static let usageNeedle = Array("\"usage\"".utf8)
     private static let turnContextNeedle = Array("turn_context".utf8)
-    private static let tokenCountNeedle = Array("token_count".utf8)
+    private static let sessionMetaNeedle = Array("session_meta".utf8)
+    private static let codexTokenNeedle = Array("\"token_".utf8)
     private static let inputTokensNeedle = Array("input_tokens".utf8)
     private static let outputTokensNeedle = Array("output_tokens".utf8)
+    private static let cacheReadNeedle = Array("cache_read_tokens".utf8)
 
     static func parseClaudeFile(_ path: String) throws -> [RawParsedEvent] {
         struct SeenClaude {
@@ -332,20 +334,46 @@ enum LogScanner {
     }
 
     static func parseCodexFile(_ path: String, disableZstd: Bool = false) throws -> [RawParsedEvent] {
-        struct CodexTotals {
-            let total: Int
+        struct Tokens: Equatable {
             let inp: Int
             let cr: Int
             let cw: Int
             let out: Int
+
+            var isValid: Bool { inp + out > 0 && cr + cw <= inp }
+
+            init(_ fields: [String: Any]) {
+                inp = nonnegInt(fields["input_tokens"])
+                cr = nonnegInt(fields["cached_input_tokens"])
+                cw = nonnegInt(fields["cache_write_input_tokens"])
+                out = nonnegInt(fields["output_tokens"])
+            }
+
+            init(delta current: Self, since previous: Self) {
+                inp = max(0, current.inp - previous.inp)
+                cr = max(0, current.cr - previous.cr)
+                cw = max(0, current.cw - previous.cw)
+                out = max(0, current.out - previous.out)
+            }
+
+            func event(ts: Double, model: String, prompt: Int) -> RawParsedEvent {
+                RawParsedEvent(
+                    ts: ts, dedupKey: "", model: model, promptTokens: prompt,
+                    inp: max(0, inp - cr - cw), cr: cr, cw: cw, cw5m: 0, cw1h: 0, out: out
+                )
+            }
         }
 
+        var sessionID: String?
         var model: String? = nil
-        var prevTot: CodexTotals? = nil
+        var previous: (total: Int, tokens: Tokens)?
+        var pendingRecord: (tokens: Tokens, index: Int?)?
+        var seenResponses = Set<String>()
         var events: [RawParsedEvent] = []
 
         try streamJSONLLines(path: path, disableZstd: disableZstd) { line in
-            guard containsBytes(line, turnContextNeedle) || containsBytes(line, tokenCountNeedle) else { return }
+            guard containsBytes(line, turnContextNeedle) || containsBytes(line, codexTokenNeedle)
+                    || (sessionID == nil && containsBytes(line, sessionMetaNeedle)) else { return }
             autoreleasepool {
                 guard let entry = parseJSONObject(line),
                       let etype = entry["type"] as? String,
@@ -353,10 +381,34 @@ enum LogScanner {
                     return
                 }
 
+                if etype == "session_meta" {
+                    if sessionID == nil { sessionID = payload["id"] as? String }
+                    return
+                }
                 if etype == "turn_context" {
                     if let m = payload["model"] as? String, !m.isEmpty {
                         model = m
                     }
+                    return
+                }
+                // Compactions and interrupted turns can have a response record without an
+                // advancing token_count. Prefer the per-response usage, never thread totals.
+                if etype == "token_usage_record" {
+                    pendingRecord = nil
+                    let explicitModel = (payload["model"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard let id = payload["response_id"] as? String, !id.isEmpty,
+                          let fields = payload["usage"] as? [String: Any],
+                          let tsRaw = entry["timestamp"] as? String,
+                          let ts = parseISOUTCTimestamp(tsRaw),
+                          let activeModel = explicitModel.flatMap({ $0.isEmpty ? nil : $0 }) ?? model else { return }
+                    let usage = Tokens(fields)
+                    guard usage.isValid else { return }
+                    // A replayed response can still have a matching snapshot to skip.
+                    pendingRecord = (usage, nil)
+                    if let sessionID, let owner = payload["thread_id"] as? String, owner != sessionID { return }
+                    guard seenResponses.insert(id).inserted else { return }
+                    pendingRecord = (usage, events.count)
+                    events.append(usage.event(ts: ts, model: activeModel, prompt: usage.inp))
                     return
                 }
                 guard etype == "event_msg", (payload["type"] as? String) == "token_count",
@@ -373,36 +425,32 @@ enum LogScanner {
                 }
                 let lastDict = (info["last_token_usage"] as? [String: Any]) ?? [:]
 
-                let currTot = CodexTotals(
-                    total: nonnegInt(totDict["total_tokens"]),
-                    inp: nonnegInt(totDict["input_tokens"]),
-                    cr: nonnegInt(totDict["cached_input_tokens"]),
-                    cw: nonnegInt(totDict["cache_write_input_tokens"]),
-                    out: nonnegInt(totDict["output_tokens"])
-                )
+                let total = nonnegInt(totDict["total_tokens"])
+                defer { pendingRecord = nil }
+                if let previous, total <= previous.total { return }
+                let current = Tokens(totDict)
+                let last = Tokens(lastDict)
+                // A fork's first snapshot includes parent totals. Only its last usage is new.
+                let delta = previous.map { Tokens(delta: current, since: $0.tokens) } ?? last
+                previous = (total, current)
 
-                if let prev = prevTot, currTot.total <= prev.total {
+                // Ordinary responses are mirrored in the next snapshot. Advance the legacy
+                // baseline even when skipping the mirror so mixed-version logs stay additive.
+                if let record = pendingRecord, record.tokens == (last.isValid ? last : delta) {
+                    // Preserve the existing day boundary for mirrored events. The
+                    // two timestamps can be on different sides of local midnight.
+                    if let index = record.index, let raw = entry["timestamp"] as? String,
+                       let ts = parseISOUTCTimestamp(raw) {
+                        var event = record.tokens.event(ts: ts, model: events[index].model, prompt: record.tokens.inp)
+                        event.responseTs = events[index].ts
+                        events[index] = event
+                    }
                     return
                 }
-
-                let lastIn = nonnegInt(lastDict["input_tokens"])
-                let dIn: Int
-                let dCr: Int
-                let dCw: Int
-                let dOut: Int
-                if let prev = prevTot {
-                    dIn = max(0, currTot.inp - prev.inp)
-                    dCr = max(0, currTot.cr - prev.cr)
-                    dCw = max(0, currTot.cw - prev.cw)
-                    dOut = max(0, currTot.out - prev.out)
-                } else {
-                    // First event uses last_token_usage so forked sessions don't recount parent totals.
-                    dIn = lastIn
-                    dCr = nonnegInt(lastDict["cached_input_tokens"])
-                    dCw = nonnegInt(lastDict["cache_write_input_tokens"])
-                    dOut = nonnegInt(lastDict["output_tokens"])
-                }
-                prevTot = currTot
+                // After a response-only record, the next cumulative delta may
+                // include tokens already accounted for. Prefer a valid last call.
+                let usage = !seenResponses.isEmpty && last.isValid ? last : delta
+                guard usage.inp + usage.out > 0 else { return }
 
                 guard let tsRaw = entry["timestamp"] as? String,
                       let tsVal = parseISOUTCTimestamp(tsRaw),
@@ -410,21 +458,15 @@ enum LogScanner {
                     return
                 }
 
-                let uncachedIn = max(0, dIn - dCr - dCw)
-                let promptTokens = lastIn > 0 ? lastIn : dIn
-                events.append(RawParsedEvent(
-                    ts: tsVal, dedupKey: "", model: activeModel,
-                    promptTokens: promptTokens, inp: uncachedIn, cr: dCr,
-                    cw: dCw, cw5m: 0, cw1h: 0, out: dOut
-                ))
+                events.append(usage.event(ts: tsVal, model: activeModel, prompt: last.inp > 0 ? last.inp : usage.inp))
             }
         }
         return events
     }
 
-    private static func stringifyStepIndex(_ value: Any?) -> String {
-        guard let value, !(value is NSNull) else { return "None" }
-        if let s = value as? String { return s }
+    private static func stringifyStepIndex(_ value: Any?) -> String? {
+        guard let value, !(value is NSNull) else { return nil }
+        if let s = value as? String { return s.isEmpty ? nil : s }
         if let b = jsonBool(value) { return b ? "True" : "False" }
         if let i = jsonStrictInt(value) { return String(i) }
         if let d = jsonDouble(value) { return String(d) }
@@ -440,32 +482,41 @@ enum LogScanner {
             convId = path
         }
 
-        var seen = Set<String>()
+        var indexByStep: [String: Int] = [:]
         var events: [RawParsedEvent] = []
 
         try streamJSONLLines(path: path) { line in
-            guard containsBytes(line, inputTokensNeedle) || containsBytes(line, outputTokensNeedle) else { return }
+            guard containsBytes(line, inputTokensNeedle) || containsBytes(line, outputTokensNeedle)
+                    || containsBytes(line, cacheReadNeedle) else { return }
             autoreleasepool {
                 guard let entry = parseJSONObject(line) else { return }
-                guard entry["input_tokens"] != nil || entry["output_tokens"] != nil else { return }
                 guard let tsRaw = entry["created_at"] as? String,
-                      let tsVal = parseISOUTCTimestamp(tsRaw),
-                      let rawModel = entry["model"] as? String, !rawModel.isEmpty else {
+                      let tsVal = parseISOUTCTimestamp(tsRaw) else {
                     return
                 }
-
-                let stepStr = stringifyStepIndex(entry["step_index"])
-                let dedupKey = "\(convId)\0\(stepStr)"
-                guard seen.insert(dedupKey).inserted else { return }
 
                 let inp = nonnegInt(entry["input_tokens"])
                 let cr = nonnegInt(entry["cache_read_tokens"])
                 let out = nonnegInt(entry["output_tokens"])
-                events.append(RawParsedEvent(
-                    ts: tsVal, dedupKey: dedupKey, model: rawModel,
+                guard inp + cr + out > 0 else { return }
+                // Checkpoints sometimes report usage without identifying the model.
+                let name = (entry["model"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                let model = name.isEmpty ? PricingCatalog.unknownAgyModel : name
+                let stepStr = stringifyStepIndex(entry["step_index"]) ?? "timestamp:\(tsRaw)"
+                let dedupKey = "\(convId)\0\(stepStr)"
+                let event = RawParsedEvent(
+                    ts: tsVal, dedupKey: dedupKey, model: model,
                     promptTokens: inp + cr, inp: inp, cr: cr,
                     cw: 0, cw5m: 0, cw1h: 0, out: out
-                ))
+                )
+                if let index = indexByStep[dedupKey] {
+                    if events[index].model == PricingCatalog.unknownAgyModel && !name.isEmpty {
+                        events[index] = event
+                    }
+                } else {
+                    indexByStep[dedupKey] = events.count
+                    events.append(event)
+                }
             }
         }
         return events
@@ -550,6 +601,7 @@ enum LogScanner {
             let paths = findAgyTranscriptFiles(config: config)
             if paths.isEmpty && !dbExists { return false }
             var seen = Set<String>()
+            var unnamed: [String: UsageEventRecord] = [:]
             UsageDatabase.streamToolEvents(
                 tool: "agy",
                 paths: paths,
@@ -559,14 +611,21 @@ enum LogScanner {
                 config: config,
                 parser: parseAgyFile
             ) { r in
-                if !r.dedupKey.isEmpty {
-                    guard seen.insert(r.dedupKey).inserted else { return }
-                }
-                onEvent(UsageEventRecord(
+                let rec = UsageEventRecord(
                     ts: r.ts, model: r.model, promptTokens: r.promptTokens,
                     inp: r.inp, cr: r.cr, cw: r.cw, cw5m: r.cw5m, cw1h: r.cw1h, out: r.out
-                ))
+                )
+                if !r.dedupKey.isEmpty {
+                    // A second transcript root can have a named copy of this step.
+                    if r.model == PricingCatalog.unknownAgyModel {
+                        if unnamed[r.dedupKey] == nil { unnamed[r.dedupKey] = rec }
+                        return
+                    }
+                    guard seen.insert(r.dedupKey).inserted else { return }
+                }
+                onEvent(rec)
             }
+            for (key, rec) in unnamed where !seen.contains(key) { onEvent(rec) }
             return true
         }
     }
@@ -652,6 +711,7 @@ enum LogScanner {
             var usd: Double = 0.0
             var reqs: Int = 0
             var inTok: Int = 0
+            var outTok: Int = 0
             var crTok: Int = 0
         }
         struct UnpricedAcc {
@@ -671,6 +731,7 @@ enum LogScanner {
 
             var dailyUsd = Array(repeating: 0.0, count: days)
             var dailyReqs = Array(repeating: 0, count: days)
+            var dailyTokens = Array(repeating: 0, count: days)
             var dailyIn = Array(repeating: 0, count: days)
             var dailyCr = Array(repeating: 0, count: days)
             var dailyUnpriced = Array(repeating: 0, count: days)
@@ -680,6 +741,7 @@ enum LogScanner {
             var totalUsd = 0.0
             var totalReqs = 0
             var totalIn = 0
+            var totalOut = 0
             var totalCr = 0
             var resolveCache: [String: PricingCatalog.ResolvedModel] = [:]
             var localEarliest: Double? = nil
@@ -717,8 +779,10 @@ enum LogScanner {
 
                 totalReqs += 1
                 totalIn += recIn
+                totalOut += nOut
                 totalCr += nCr
                 dailyReqs[dIdx] += 1
+                dailyTokens[dIdx] += recIn + nOut
                 dailyIn[dIdx] += recIn
                 dailyCr[dIdx] += nCr
 
@@ -726,7 +790,7 @@ enum LogScanner {
                 if resolved.status == .unpriced {
                     var u = unpriced[key] ?? UnpricedAcc()
                     u.reqs += 1
-                    u.tokens += pTok + nOut
+                    u.tokens += recIn + nOut
                     unpriced[key] = u
                     dailyUnpriced[dIdx] += 1
                     return
@@ -749,6 +813,7 @@ enum LogScanner {
                 acc.usd += usd
                 acc.reqs += 1
                 acc.inTok += recIn
+                acc.outTok += nOut
                 acc.crTok += nCr
                 perModel[key] = acc
             }
@@ -760,7 +825,7 @@ enum LogScanner {
 
             var modelsList: [ModelCost] = []
             for (model, stats) in perModel.sorted(by: { $0.value.usd > $1.value.usd }) {
-                if stats.usd <= 0 && !(catalog[model]?.free ?? false) { continue }
+                if stats.inTok + stats.outTok == 0 && !(catalog[model]?.free ?? false) { continue }
                 let hitPct = stats.inTok > 0
                     ? roundHalfToEven(100.0 * Double(stats.crTok) / Double(stats.inTok), places: 1)
                     : nil
@@ -768,12 +833,13 @@ enum LogScanner {
                     model: model,
                     usd: roundHalfToEven(stats.usd, places: 2),
                     requests: stats.reqs,
+                    tokens: stats.inTok + stats.outTok,
                     cacheHitPct: hitPct
                 ))
             }
 
             let unpricedList = unpriced
-                .sorted { ($0.value.reqs != $1.value.reqs) ? ($0.value.reqs > $1.value.reqs) : ($0.key < $1.key) }
+                .sorted { ($0.value.tokens != $1.value.tokens) ? ($0.value.tokens > $1.value.tokens) : ($0.key < $1.key) }
                 .map { UnpricedModel(model: $0.key, requests: $0.value.reqs, tokens: $0.value.tokens, status: "unknown") }
 
             let toolLower = !unpricedList.isEmpty || (scanErr != nil)
@@ -791,6 +857,7 @@ enum LogScanner {
                 error: scanErr,
                 usd: roundHalfToEven(totalUsd, places: 2),
                 requests: totalReqs,
+                tokens: totalIn + totalOut,
                 inputTokens: totalIn,
                 cacheReadTokens: totalCr,
                 cacheHitPct: toolHit,
@@ -798,6 +865,7 @@ enum LogScanner {
                 daily: DailySeries(
                     usd: dailyUsd.map { roundHalfToEven($0, places: 2) },
                     requests: dailyReqs,
+                    tokens: dailyTokens,
                     inputTokens: dailyIn,
                     cacheReadTokens: dailyCr,
                     unpricedRequests: dailyUnpriced
@@ -822,6 +890,7 @@ enum LogScanner {
                 error: tr.error,
                 usd: tr.usd,
                 requests: tr.requests,
+                tokens: tr.tokens,
                 inputTokens: tr.inputTokens,
                 cacheReadTokens: tr.cacheReadTokens,
                 cacheHitPct: tr.cacheHitPct,

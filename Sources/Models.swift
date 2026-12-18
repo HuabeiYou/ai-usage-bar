@@ -352,13 +352,14 @@ struct ModelCost: Codable, Sendable, Equatable {
     let model: String
     let usd: Double
     let requests: Int
+    let tokens: Int
     let cacheHitPct: Double?
 }
 
 struct UnpricedModel: Codable, Hashable, Sendable {
     let model: String
     let requests: Int
-    let tokens: Int?
+    let tokens: Int
     let status: String?
 }
 
@@ -376,6 +377,7 @@ struct ApiCost: Codable, Sendable, Equatable {
     let days: Int
     let usd: Double
     let requests: Int
+    let tokens: Int
     let inputTokens: Int?
     let cacheReadTokens: Int?
     let cacheHitPct: Double?
@@ -536,6 +538,7 @@ struct UsageReport: Codable, Sendable {
 struct DailySeries: Codable, Sendable, Equatable {
     let usd: [Double]
     let requests: [Int]
+    let tokens: [Int]
     let inputTokens: [Int]
     let cacheReadTokens: [Int]
     let unpricedRequests: [Int]
@@ -549,6 +552,7 @@ struct AnalyticsToolReport: Codable, Sendable, Equatable {
     let error: String?
     let usd: Double
     let requests: Int
+    let tokens: Int
     let inputTokens: Int
     let cacheReadTokens: Int
     let cacheHitPct: Double?
@@ -685,14 +689,18 @@ enum ReportTimeframe: Int, CaseIterable, Identifiable {
 
 enum ReportMetric: String, CaseIterable, Identifiable {
     case apiValue
-    case requests
+    case tokens
     case cacheHit
+
+    init(savedValue: String) {
+        self = savedValue == "requests" ? .tokens : ReportMetric(rawValue: savedValue) ?? .apiValue
+    }
 
     var id: String { rawValue }
     var label: String {
         switch self {
         case .apiValue: L10n.text("API Value", zh: "API 价值")
-        case .requests: L10n.text("Requests", zh: "请求数")
+        case .tokens: L10n.text("Tokens", zh: "Token 数")
         case .cacheHit: L10n.text("Cache Hit", zh: "缓存命中")
         }
     }
@@ -758,11 +766,15 @@ func formatCompactUSD(_ amount: Double) -> String {
 }
 
 func formatCompactCount(_ count: Int) -> String {
-    let value = Double(count)
-    if value >= 1_000_000_000 { return String(format: "%.1fB", value / 1_000_000_000) }
-    if value >= 1_000_000 { return String(format: "%.1fM", value / 1_000_000) }
-    if value >= 1_000 { return String(format: "%.1fk", value / 1_000) }
-    return count.formatted()
+    guard count >= 1_000 else { return count.formatted() }
+    let units = ["k", "M", "B", "T"]
+    var value = Double(count) / 1_000
+    var index = 0
+    while (value * 10).rounded() >= 10_000, index < units.count - 1 {
+        value /= 1_000
+        index += 1
+    }
+    return String(format: "%.1f", value) + units[index]
 }
 
 func formatCatalogStatus(_ pricing: PricingInfo?) -> String {

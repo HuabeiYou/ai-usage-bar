@@ -14,6 +14,11 @@ struct RawParsedEvent: Sendable {
     let cw5m: Int
     let cw1h: Int
     let out: Int
+
+    // A response can be indexed before its matching snapshot arrives. Replace
+    // that earlier row even if the reported event now uses the snapshot time.
+    var responseTs: Double? = nil
+    var replacementStart: Double { min(ts, responseTs ?? ts) }
 }
 
 struct CollectedEventRow: Sendable {
@@ -109,6 +114,15 @@ enum UsageDatabase {
     static let schemaVersion: Int32 = 3
     static let commitBatchSize = 200
     static let activeFileQuietSecs: Double = 5.0
+
+    // Parser changes can alter the events in an unchanged log. Version the cache
+    // independently of the database schema so older readers can still open it.
+    private static func parserVersion(for tool: String) -> Int32 {
+        switch tool {
+        case "codex", "agy": 1
+        default: 0
+        }
+    }
 
     private static let initLock = OSAllocatedUnfairLock()
     private static let warningsLock = OSAllocatedUnfairLock<[String: String]>(initialState: [:])
@@ -312,6 +326,13 @@ enum UsageDatabase {
                         throw error
                     }
                 }
+                try exec(db, """
+                    CREATE TABLE IF NOT EXISTS file_parser_versions (
+                        file_id INTEGER PRIMARY KEY REFERENCES files(id) ON DELETE CASCADE,
+                        mtime_ns INTEGER NOT NULL,
+                        version INTEGER NOT NULL
+                    )
+                    """)
                 return db
             } catch {
                 sqlite3_close(db)
@@ -513,8 +534,14 @@ enum UsageDatabase {
         do {
             var cachedMeta: [String: FileFingerprint] = [:]
             var cachedAge: [String: Double] = [:]
+            let version = parserVersion(for: tool)
+            var outdated = Set<String>()
 
-            let metaStmt = try prepare(db, "SELECT source_key, ino, mtime_ns, size, max_ts FROM files WHERE tool = ?")
+            let metaStmt = try prepare(db, """
+                SELECT f.source_key, f.ino, f.mtime_ns, f.size, f.max_ts, v.version
+                FROM files f LEFT JOIN file_parser_versions v ON v.file_id = f.id AND v.mtime_ns = f.mtime_ns
+                WHERE f.tool = ?
+                """)
             defer { sqlite3_finalize(metaStmt) }
             bindText(metaStmt, 1, tool)
             while sqlite3_step(metaStmt) == SQLITE_ROW {
@@ -527,6 +554,9 @@ enum UsageDatabase {
                     cachedAge[skey] = sqlite3_column_double(metaStmt, 4)
                 } else {
                     cachedAge[skey] = Double(mtimeNs) / 1_000_000_000.0
+                }
+                if sqlite3_column_int(metaStmt, 5) < version {
+                    outdated.insert(skey)
                 }
             }
 
@@ -567,7 +597,10 @@ enum UsageDatabase {
             var dirtyItems: [DirtyFileItem] = []
             for (skey, item) in bestByKey {
                 if cachedMeta[skey] == item.fp {
-                    continue
+                    // Refresh only accessible files in the requested window. Keep
+                    // indexed history for logs that a CLI already removed.
+                    guard outdated.contains(skey),
+                          max(cachedAge[skey] ?? 0, item.fp.mtimeSecs) >= cutoffTs else { continue }
                 }
                 if item.fp.mtimeSecs < cutoffTs && cachedMeta[skey] == nil {
                     continue
@@ -603,6 +636,9 @@ enum UsageDatabase {
 
                     if !upserts.isEmpty {
                         let findOld = try prepare(db, "SELECT id FROM files WHERE tool = ? AND source_key = ?")
+                        let markParsed = try prepare(db, """
+                            INSERT OR REPLACE INTO file_parser_versions(file_id, mtime_ns, version) VALUES (?, ?, ?)
+                            """)
                         // Events older than the file's earliest current event were dropped by the vendor
                         // (compaction, rewrite, truncation): keep them so history outlives the log. Newer
                         // ones are re-inserted from the fresh parse, so the two sets never overlap in time.
@@ -627,6 +663,7 @@ enum UsageDatabase {
                             """)
                         defer {
                             sqlite3_finalize(findOld)
+                            sqlite3_finalize(markParsed)
                             sqlite3_finalize(delReplaced)
                             sqlite3_finalize(delPathDup)
                             sqlite3_finalize(updFile)
@@ -643,7 +680,7 @@ enum UsageDatabase {
                             }
                             if fpCommit != item.fp {
                                 liveKeys.insert(item.skey)
-                                liveMinTs[item.skey] = item.events.map(\.ts).min() ?? .infinity
+                                liveMinTs[item.skey] = item.events.lazy.map(\.replacementStart).min() ?? .infinity
                                 for ev in item.events where ev.ts >= cutoffTs {
                                     liveRows.append(CollectedEventRow(
                                         sourceKey: item.skey, ts: ev.ts, dedupKey: ev.dedupKey, model: ev.model,
@@ -671,10 +708,10 @@ enum UsageDatabase {
                             if let existingID {
                                 // Re-index in place, keeping events the file no longer contains.
                                 // No events now (emptied file): keep everything indexed before.
-                                if let minTs {
+                                if let replaceFrom = item.events.lazy.map(\.replacementStart).min() {
                                     sqlite3_reset(delReplaced)
                                     sqlite3_bind_int64(delReplaced, 1, existingID)
-                                    sqlite3_bind_double(delReplaced, 2, minTs)
+                                    sqlite3_bind_double(delReplaced, 2, replaceFrom)
                                     guard sqlite3_step(delReplaced) == SQLITE_DONE else {
                                         throw UsageDatabaseError.sqlite("Event replace failed")
                                     }
@@ -741,6 +778,15 @@ enum UsageDatabase {
                                 }
                             }
 
+                            if version > 0 {
+                                sqlite3_reset(markParsed)
+                                sqlite3_bind_int64(markParsed, 1, fileID)
+                                sqlite3_bind_int64(markParsed, 2, item.fp.mtimeNs)
+                                sqlite3_bind_int(markParsed, 3, version)
+                                guard sqlite3_step(markParsed) == SQLITE_DONE else {
+                                    throw UsageDatabaseError.sqlite("Parser version update failed")
+                                }
+                            }
                             if existingID != nil {
                                 sqlite3_reset(fixRange)
                                 sqlite3_bind_int64(fixRange, 1, fileID)
@@ -810,7 +856,7 @@ enum UsageDatabase {
                         toUpsert.append(UpsertItem(skey: out.item.skey, path: out.item.path, fp: fpAfter, events: events))
                     } else {
                         liveKeys.insert(out.item.skey)
-                        liveMinTs[out.item.skey] = events.map(\.ts).min() ?? .infinity
+                        liveMinTs[out.item.skey] = events.lazy.map(\.replacementStart).min() ?? .infinity
                         for ev in events where ev.ts >= cutoffTs {
                             liveRows.append(CollectedEventRow(
                                 sourceKey: out.item.skey, ts: ev.ts, dedupKey: ev.dedupKey, model: ev.model,
