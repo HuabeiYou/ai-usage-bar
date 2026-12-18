@@ -711,35 +711,16 @@ struct UnpricedNotice {
     let items: [(tool: UsageTool, item: UnpricedModel)]
     let lang: ResolvedLanguage
 
-    static func displayName(_ model: String, lang: ResolvedLanguage) -> String {
-        model == PricingCatalog.unknownAgyModel
-            ? L10n.text("Unknown model", zh: "未记录模型", lang: lang)
-            : model
-    }
-
-    private var hasUnknownModel: Bool {
-        items.contains { $0.item.model == PricingCatalog.unknownAgyModel }
-    }
-
     var editableModels: [String] {
         var seen = Set<String>()
         return items.compactMap { entry in
             let model = entry.item.model
-            return model != PricingCatalog.unknownAgyModel && seen.insert(model).inserted ? model : nil
+            return seen.insert(model).inserted ? model : nil
         }
     }
 
     var title: String {
         let count = editableModels.count
-        if hasUnknownModel {
-            if count > 0 { return L10n.text("Unpriced usage", zh: "部分用量未定价", lang: lang) }
-            let tokens = formatCompactCount(items.reduce(0) { $0 + $1.item.tokens })
-            return L10n.text(
-                "Antigravity · \(tokens) tokens unpriced",
-                zh: "Antigravity · \(tokens) 个 token 未定价",
-                lang: lang
-            )
-        }
         let noun = count == 1 ? "model" : "models"
         return L10n.text("\(count) \(noun) unpriced", zh: "\(count) 个模型未定价", lang: lang)
     }
@@ -747,27 +728,17 @@ struct UnpricedNotice {
     var tooltip: String {
         var lines = [L10n.text("These tokens count toward usage but have no API value estimate.", zh: "以下 token 已计入用量，未计入等效 API 价值。", lang: lang)]
         for (tool, item) in items {
-            let name = Self.displayName(item.model, lang: lang)
             lines.append(L10n.text(
-                "\(name) (\(tool.name)) · \(item.tokens.formatted()) tokens",
-                zh: "\(name)（\(tool.name)）· \(item.tokens.formatted()) 个 token",
+                "\(item.model) (\(tool.name)) · \(item.tokens.formatted()) tokens",
+                zh: "\(item.model)（\(tool.name)）· \(item.tokens.formatted()) 个 token",
                 lang: lang
             ))
         }
-        if hasUnknownModel {
-            lines.append(L10n.text(
-                "Antigravity omitted the model name for some steps, so their price is unknown.",
-                zh: "Antigravity 未记录部分步骤的模型名称，无法确定价格。",
-                lang: lang
-            ))
-        }
-        if !editableModels.isEmpty {
-            lines.append(L10n.text(
-                "For named models, update the catalog or set a price in prices.json.",
-                zh: "对已记录名称的模型，可更新价格目录或在 prices.json 中设置价格。",
-                lang: lang
-            ))
-        }
+        lines.append(L10n.text(
+            "Update the catalog or set a price in prices.json.",
+            zh: "可更新价格目录或在 prices.json 中设置价格。",
+            lang: lang
+        ))
         return lines.joined(separator: "\n")
     }
 }
@@ -782,12 +753,12 @@ struct PricingWarningBanner: View {
     let onUpdateCatalog: () -> Void
     let onEditPrices: ([String]) -> Void
 
-    private var unpricedList: [(tool: UsageTool, item: UnpricedModel)] { summary?.unpriced ?? [] }
+    private var unpricedList: [(tool: UsageTool, item: UnpricedModel)] { summary?.missingPrices ?? [] }
     private var hasUnpriced: Bool { !unpricedList.isEmpty }
     private var hasSyncError: Bool { !(pricing?.lastError?.isEmpty ?? true) }
     private var catalogIsVeryStale: Bool { (pricing?.ageHours ?? 0) > 168 }
     private var showSyncErrorInUsage: Bool {
-        hasSyncError && (catalogIsVeryStale || unpricedList.contains { $0.item.model != PricingCatalog.unknownAgyModel })
+        hasSyncError && (catalogIsVeryStale || hasUnpriced)
     }
     private var configErrors: [String] { pricing?.configErrors ?? [] }
     private var shouldShow: Bool { hasUnpriced || showSyncErrorInUsage || !configErrors.isEmpty || priceActionError != nil }
@@ -820,7 +791,7 @@ struct PricingWarningBanner: View {
                                 .lineLimit(1)
                         }
                         .help(notice.tooltip)
-                    } else if hasSyncError {
+                    } else if showSyncErrorInUsage {
                         Text(L10n.text("Catalog sync failed", zh: "价格目录同步失败", lang: lang))
                             .font(.caption2.weight(.medium))
                             .foregroundStyle(Color(nsColor: .systemRed))
@@ -854,7 +825,7 @@ struct PricingWarningBanner: View {
                         }
                         .buttonStyle(.borderedProminent)
                         .controlSize(.mini)
-                    } else if !editableModels.isEmpty || !configErrors.isEmpty || priceActionError != nil || !hasUnpriced {
+                    } else {
                         Button(L10n.text("Edit prices.json", zh: "编辑 prices.json", lang: lang)) {
                             onEditPrices(editableModels)
                         }

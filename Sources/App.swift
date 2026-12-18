@@ -335,7 +335,7 @@ final class StatusItemController: NSObject, NSPopoverDelegate {
             let ts = L10n.formatTimeHM(report.generatedAt)
             tipParts.append(L10n.text("stale · as of \(ts)", zh: "已过期 · 截至 \(ts)"))
         }
-        if let unpricedCount = report.apiCostSummary?.unpriced.count, unpricedCount > 0 {
+        if let unpricedCount = report.apiCostSummary?.missingPrices.count, unpricedCount > 0 {
             tipParts.append(L10n.text("⚠ \(unpricedCount) unpriced", zh: "⚠ \(unpricedCount) 个未定价"))
         }
         let readable = tipParts.joined(separator: " · ")

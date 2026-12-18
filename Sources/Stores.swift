@@ -156,7 +156,7 @@ final class UsageStore: ObservableObject {
             refreshError = nil
             lastObservedPricesMtime = startPricesMtime
 
-            let hasUnpriced = !(newReport.apiCostSummary?.unpriced.isEmpty ?? true)
+            let hasUnpriced = !(newReport.apiCostSummary?.missingPrices.isEmpty ?? true)
             let syncErr = newReport.pricing?.lastError
             let verified = (newReport.pricing?.updateVerified == true) && (syncErr?.isEmpty ?? true)
             if updatePrices {

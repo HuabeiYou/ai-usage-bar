@@ -361,6 +361,9 @@ struct UnpricedModel: Codable, Hashable, Sendable {
     let requests: Int
     let tokens: Int
     let status: String?
+
+    // A catalog update can only help when the log identifies the model.
+    var hasModelName: Bool { model != PricingCatalog.unknownAgyModel }
 }
 
 struct PricingInfo: Codable, Sendable, Equatable {
@@ -485,6 +488,10 @@ struct ApiCostSummary {
     let totalUsd: Double
     let overallCacheHitPct: Double?
     let unpriced: [(tool: UsageTool, item: UnpricedModel)]
+
+    var missingPrices: [(tool: UsageTool, item: UnpricedModel)] {
+        unpriced.filter { $0.item.hasModelName }
+    }
 }
 
 struct UsageReport: Codable, Sendable {
@@ -541,7 +548,8 @@ struct DailySeries: Codable, Sendable, Equatable {
     let tokens: [Int]
     let inputTokens: [Int]
     let cacheReadTokens: [Int]
-    let unpricedRequests: [Int]
+    let missingPriceRequests: [Int]
+    let unnamedTokens: [Int]
 }
 
 struct AnalyticsToolReport: Codable, Sendable, Equatable {
@@ -560,6 +568,11 @@ struct AnalyticsToolReport: Codable, Sendable, Equatable {
     let daily: DailySeries
     let models: [ModelCost]
     let unpriced: [UnpricedModel]
+
+    // The estimate still excludes unnamed usage. Only actionable pricing
+    // issues and actual scan errors warrant a warning in the interface.
+    var hasPriceWarning: Bool { error != nil || unpriced.contains(where: \.hasModelName) }
+    var unnamedTokens: Int { unpriced.reduce(0) { $0 + ($1.hasModelName ? 0 : $1.tokens) } }
 }
 
 struct AnalyticsReport: Codable, Sendable {

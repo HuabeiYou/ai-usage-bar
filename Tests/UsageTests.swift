@@ -123,6 +123,23 @@ private func testReports(_ config: BackendConfig) throws {
         check(agy.models.first?.tokens == 12 && agy.unpriced.first?.tokens == 140 && agy.lowerBound,
               "prefer a named step, unknown steps contribute tokens only")
         check(agy.unpriced.first?.model == PricingCatalog.unknownAgyModel && agy.usd == 0, "unknown price is never guessed")
+        check(!agy.hasPriceWarning && agy.unnamedTokens == 140 && agy.daily.unnamedTokens.suffix(2) == [100, 40],
+              "unnamed Antigravity tokens are disclosed without a pricing alert")
+        check(agy.daily.missingPriceRequests.allSatisfy { $0 == 0 } && !codex.hasPriceWarning,
+              "no daily or tool warning for unnamed steps or priced usage")
+        check(claude.hasPriceWarning && claude.daily.missingPriceRequests.last == 1 && claude.unnamedTokens == 0,
+              "a named model missing from the catalog still needs a price")
+        let neutral = ApiCostSummary(days: days, segments: [], totalUsd: 0, overallCacheHitPct: nil,
+                                     unpriced: agy.unpriced.map { (.agy, $0) })
+        check(neutral.missingPrices.isEmpty, "no menu bar or usage banner for unnamed steps")
+        let mixed = ApiCostSummary(days: days, segments: [], totalUsd: 0, overallCacheHitPct: nil,
+                                   unpriced: neutral.unpriced + claude.unpriced.map { (.claude, $0) })
+        check(mixed.missingPrices.map { $0.item.model } == ["unlisted"], "only missing prices reach the catalog actions")
+        for lang in [ResolvedLanguage.en, .zh] {
+            let help = L10n.apiValueHelp("$42", unnamedTokens: agy.unnamedTokens, lang: lang)
+            check(help.contains("140") && help.contains("Antigravity") && !help.contains("≥"), "neutral price tooltip")
+            check(L10n.apiValueHelp("$42", unnamedTokens: 0, lang: lang) == "$42", "no disclosure for fully priced usage")
+        }
         for tool in report.tools {
             check(tool.daily.tokens.count == days && tool.daily.tokens.reduce(0, +) == tool.tokens, "daily totals")
             let modelTotal = tool.models.reduce(0) { $0 + $1.tokens } + tool.unpriced.reduce(0) { $0 + $1.tokens }
@@ -142,6 +159,23 @@ private func testReports(_ config: BackendConfig) throws {
         let decoded = try JSONDecoder().decode(AnalyticsReport.self, from: JSONEncoder().encode(report))
         check(decoded.tools == report.tools, "report round trip")
     }
+}
+
+private func testPriceWarnings(_ config: BackendConfig) throws {
+    let now = parseISOUTCDate("2026-01-10T20:00:00Z")!
+    let ag = config.agyTranscriptRootsOverride![0] + "/mixed/.system_generated/logs/transcript.jsonl"
+    try fixture(ag, [
+        #"{"step_index":1,"created_at":"2026-01-10T08:04:00Z","model":"not-in-catalog","input_tokens":32}"#
+    ])
+    let zst = config.codexHomeOverride! + "/sessions/disabled.jsonl.zst"
+    try fixture(zst, [context])
+    let report = LogScanner.buildAnalyticsReport(days: 7, now: now, config: config)
+    let mixed = report[.agy]!
+    check(mixed.hasPriceWarning && mixed.unnamedTokens == 140 && mixed.tokens == 184,
+          "named and unnamed usage can coexist in one tool")
+    check(mixed.daily.missingPriceRequests.suffix(2) == [0, 1] && mixed.daily.unnamedTokens.suffix(2) == [100, 40],
+          "a missing price only warns on its own day")
+    check(report[.codex]!.error != nil && report[.codex]!.hasPriceWarning, "unreadable archive still warns")
 }
 
 private func testReindex(_ config: BackendConfig) throws {
@@ -243,6 +277,7 @@ private struct UsageTests {
         try testReindex(config)
         try testDelayedMirror(config)
         try testInheritedMirror(config)
+        try testPriceWarnings(config)
         print("PASS: parser, token totals, pricing, chart data, metric preferences, incremental SQLite refresh")
     }
 }

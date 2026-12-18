@@ -95,7 +95,7 @@ private struct ReportModelRow: Identifiable {
     let cacheHitPct: Double?
     let usd: Double?
     let share: Double
-    let isUnpriced: Bool
+    var missingPrice: Bool { usd == nil && model != PricingCatalog.unknownAgyModel }
 }
 
 struct AnalyticsPane: View {
@@ -170,10 +170,6 @@ struct AnalyticsPane: View {
 
     private var overallCacheHitPct: Double? {
         totalInputTokens > 0 ? (Double(totalCacheReadTokens) / Double(totalInputTokens) * 100.0) : nil
-    }
-
-    private var isLowerBound: Bool {
-        activeToolReports.contains { $0.lowerBound }
     }
 
     private var barPoints: [ReportBarPoint] {
@@ -256,8 +252,7 @@ struct AnalyticsPane: View {
                     tokens: m.tokens,
                     cacheHitPct: m.cacheHitPct,
                     usd: m.usd,
-                    share: (totalUsd > 0 || modelSum > 0) ? (m.usd / denom) : 0,
-                    isUnpriced: false
+                    share: (totalUsd > 0 || modelSum > 0) ? (m.usd / denom) : 0
                 ))
             }
             for u in tr.unpriced {
@@ -268,8 +263,7 @@ struct AnalyticsPane: View {
                     tokens: u.tokens,
                     cacheHitPct: nil,
                     usd: nil,
-                    share: 0,
-                    isUnpriced: true
+                    share: 0
                 ))
             }
         }
@@ -415,21 +409,25 @@ struct AnalyticsPane: View {
         let spacing: CGFloat = 8
         let columns = Array(repeating: GridItem(.flexible(), spacing: spacing), count: 3)
         let dailyUsd = totalUsd / Double(max(1, days))
+        let showPriceWarning = activeToolReports.contains(where: \.hasPriceWarning)
+        let unnamedTokens = activeToolReports.reduce(0) { $0 + $1.unnamedTokens }
+        let price = "\(showPriceWarning ? "≥" : "")\(formatUSD(totalUsd, exact: true))"
+        let priceSummary = L10n.text(
+            "\(price) total · \(formatUSD(dailyUsd, exact: true))/day",
+            zh: "总计 \(price) · 日均 \(formatUSD(dailyUsd, exact: true))",
+            lang: lang
+        )
         let dailyTokens = Int((Double(totalTokens) / Double(max(1, days))).rounded())
         let outputTokens = totalTokens - totalInputTokens
         let perDayUnit = L10n.text("/d", zh: "/天", lang: lang)
         return LazyVGrid(columns: columns, spacing: spacing) {
             kpiCard(
                 label: L10n.text("API value", zh: "API 价值", lang: lang),
-                value: "\(isLowerBound ? "≥" : "")\(formatCompactUSD(totalUsd))",
-                valueColor: isLowerBound ? Color(nsColor: .systemOrange) : .primary,
-                showWarning: isLowerBound,
+                value: "\(showPriceWarning ? "≥" : "")\(formatCompactUSD(totalUsd))",
+                valueColor: showPriceWarning ? Color(nsColor: .systemOrange) : .primary,
+                showWarning: showPriceWarning,
                 subline: "\(formatCompactUSD(dailyUsd))\(perDayUnit)",
-                tooltip: L10n.text(
-                    "\(isLowerBound ? "≥" : "")\(formatUSD(totalUsd, exact: true)) total · \(formatUSD(dailyUsd, exact: true))/day",
-                    zh: "总计 \(isLowerBound ? "≥" : "")\(formatUSD(totalUsd, exact: true)) · 日均 \(formatUSD(dailyUsd, exact: true))",
-                    lang: lang
-                )
+                tooltip: L10n.apiValueHelp(priceSummary, unnamedTokens: unnamedTokens, lang: lang)
             )
             kpiCard(
                 label: L10n.text("Tokens", zh: "Token 数", lang: lang),
@@ -563,7 +561,7 @@ struct AnalyticsPane: View {
         switch store.selectedMetric {
         case .apiValue:
             let share = totalUsd > 0 ? Int((tr.usd / totalUsd * 100).rounded()) : 0
-            return "\(tr.lowerBound ? "≥" : "")\(formatCompactUSD(tr.usd)) (\(share)%)"
+            return "\(tr.hasPriceWarning ? "≥" : "")\(formatCompactUSD(tr.usd)) (\(share)%)"
         case .tokens:
             let share = totalTokens > 0 ? Int((Double(tr.tokens) / Double(totalTokens) * 100).rounded()) : 0
             return "\(formatCompactCount(tr.tokens)) (\(share)%)"
@@ -574,12 +572,12 @@ struct AnalyticsPane: View {
 
     private func chipTooltip(for tr: AnalyticsToolReport) -> String {
         let lang = appLanguage.resolved
-        var parts = ["\(tr.tool.name): \(tr.lowerBound ? "≥" : "")\(formatUSD(tr.usd, exact: true))"]
+        var parts = ["\(tr.tool.name): \(tr.hasPriceWarning ? "≥" : "")\(formatUSD(tr.usd, exact: true))"]
         parts.append(L10n.text("\(tr.tokens.formatted()) tokens", zh: "\(tr.tokens.formatted()) 个 token", lang: lang))
         if let hit = tr.cacheHitPct {
             parts.append(L10n.text("\(formatCachePct(hit)) cache", zh: "缓存 \(formatCachePct(hit))", lang: lang))
         }
-        return parts.joined(separator: " · ")
+        return L10n.apiValueHelp(parts.joined(separator: " · "), unnamedTokens: tr.unnamedTokens, lang: lang)
     }
 
     private func cacheYScale(for points: [ReportCachePoint]) -> (domain: ClosedRange<Double>, ticks: [Double]) {
@@ -715,9 +713,10 @@ struct AnalyticsPane: View {
         .chartXAxis {
             let lang = appLanguage.resolved
             AxisMarks(values: .stride(by: .day, count: dayStride)) { value in
-                // The final weekly tick in a 30-day window has only two days of room.
-                let alignEnd = report.days == 30 && value.index == value.count - 1
-                AxisValueLabel(anchor: alignEnd ? .topTrailing : nil) {
+                // Center the interior weeks so longer dates leave room for the last label.
+                let anchor: UnitPoint? = report.days != 30 || value.index == 0
+                    ? nil : (value.index == value.count - 1 ? .topTrailing : .top)
+                AxisValueLabel(anchor: anchor) {
                     if let d = value.as(Date.self) {
                         if report.days <= 7 {
                             Text(L10n.formatWeekday(d, lang: lang))
@@ -802,7 +801,7 @@ struct AnalyticsPane: View {
 
                     if let idx = store.hoveredDayIndex, dates.indices.contains(idx), plotRect.width > 0 {
                         let barX = (proxy.position(forX: dates[idx]) ?? 0) + plotRect.minX
-                        let calloutWidth: CGFloat = store.selectedMetric == .tokens ? 212 : 188
+                        let calloutWidth: CGFloat = store.selectedMetric == .cacheHit ? 188 : 212
                         let placeLeft = (barX + calloutWidth + 12) > plotRect.maxX
                         let xPos = placeLeft
                             ? max(plotRect.minX + 2, barX - calloutWidth - 8)
@@ -843,7 +842,8 @@ struct AnalyticsPane: View {
         let isToday = Calendar.current.isDateInToday(date)
         let title = L10n.formatWeekdayMonthDay(date, lang: lang)
             + (isToday ? L10n.text(" · so far", zh: " · 截至目前", lang: lang) : "")
-        let dayUnpriced = activeToolReports.contains { $0.daily.unpricedRequests[dayIndex] > 0 }
+        let dayUnpriced = activeToolReports.contains { $0.daily.missingPriceRequests[dayIndex] > 0 }
+        let unnamedTokens = activeToolReports.reduce(0) { $0 + $1.daily.unnamedTokens[dayIndex] }
         let dayTokens = activeToolReports.reduce(0) { $0 + $1.daily.tokens[dayIndex] }
 
         return VStack(alignment: .leading, spacing: 5) {
@@ -861,7 +861,7 @@ struct AnalyticsPane: View {
                     let tUsd = tr.daily.usd[dayIndex]
                     let tIn = tr.daily.inputTokens[dayIndex]
                     let tCr = tr.daily.cacheReadTokens[dayIndex]
-                    let tUnp = tr.daily.unpricedRequests[dayIndex] > 0
+                    let tUnp = tr.daily.missingPriceRequests[dayIndex] > 0
                     HStack(spacing: 5) {
                         Circle()
                             .fill(tr.tool.brandColor)
@@ -900,6 +900,16 @@ struct AnalyticsPane: View {
                             .foregroundStyle(dayUnpriced && store.selectedMetric == .apiValue ? Color(nsColor: .systemOrange) : .primary)
                     }
                     .font(.caption2)
+                }
+                if store.selectedMetric == .apiValue && unnamedTokens > 0 {
+                    Text(L10n.text(
+                        "Antigravity omitted the model name.\n\(unnamedTokens.formatted()) tokens excluded.",
+                        zh: "Antigravity 未记录模型名\n\(unnamedTokens.formatted()) 个 token 未计价",
+                        lang: lang
+                    ))
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
                 }
             }
         }
@@ -982,14 +992,11 @@ struct AnalyticsPane: View {
 
                     ForEach(visibleRows) { row in
                         let sharePct = Int((row.share * 100).rounded())
-                        let modelName = UnpricedNotice.displayName(row.model, lang: lang)
+                        let modelName = row.model == PricingCatalog.unknownAgyModel
+                            ? L10n.text("Unknown model", zh: "未记录模型", lang: lang) : row.model
                         let rowHelp = if row.model == PricingCatalog.unknownAgyModel {
-                            L10n.text(
-                                "Antigravity omitted the model name. \(row.tokens.formatted()) tokens are excluded from API value.",
-                                zh: "Antigravity 未记录模型名称，\(row.tokens.formatted()) 个 token 未计入等效 API 价值。",
-                                lang: lang
-                            )
-                        } else if row.isUnpriced {
+                            L10n.apiValueHelp(modelName, unnamedTokens: row.tokens, lang: lang)
+                        } else if row.missingPrice {
                             L10n.text(
                                 "\(modelName) (\(row.tool.name)) · \(row.tokens.formatted()) tokens · unpriced (right-click to ignore)",
                                 zh: "\(modelName)（\(row.tool.name)）· \(row.tokens.formatted()) 个 token · 未定价（右键可忽略）",
@@ -1004,7 +1011,7 @@ struct AnalyticsPane: View {
                         }
                         GridRow {
                             HStack(spacing: 5) {
-                                if row.isUnpriced {
+                                if row.missingPrice {
                                     Image(systemName: "exclamationmark.triangle.fill")
                                         .font(.system(size: 9))
                                         .foregroundStyle(Color(nsColor: .systemOrange))
@@ -1035,15 +1042,17 @@ struct AnalyticsPane: View {
                                 Text(formatUSD(usd, exact: usd < 100))
                                     .font(.caption.weight(.medium))
                                     .monospacedDigit()
-                            } else {
+                            } else if row.missingPrice {
                                 Text(L10n.text("unpriced", zh: "未定价", lang: lang))
                                     .font(.caption2)
                                     .foregroundStyle(Color(nsColor: .systemOrange))
+                            } else {
+                                Text("—").font(.caption).foregroundStyle(.secondary)
                             }
                         }
                         .help(rowHelp)
                         .contextMenu {
-                            if row.isUnpriced && row.model != PricingCatalog.unknownAgyModel {
+                            if row.missingPrice {
                                 Button(L10n.text("Ignore \"\(modelName)\"", zh: "忽略“\(modelName)”", lang: lang)) {
                                     store.ignoreModel(row.model)
                                 }
@@ -1082,7 +1091,7 @@ struct AnalyticsPane: View {
     private func metaSection(report: AnalyticsReport) -> some View {
         let lang = appLanguage.resolved
         let notice = UnpricedNotice(
-            items: activeToolReports.flatMap { tr in tr.unpriced.map { (tr.tool, $0) } },
+            items: activeToolReports.flatMap { tr in tr.unpriced.filter(\.hasModelName).map { (tr.tool, $0) } },
             lang: lang
         )
         let scanErrors = activeToolReports.compactMap { t -> String? in

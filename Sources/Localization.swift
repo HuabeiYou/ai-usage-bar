@@ -82,6 +82,17 @@ enum L10n {
         (lang ?? resolved).isChinese ? zh : en
     }
 
+    static func apiValueHelp(_ summary: String, unnamedTokens: Int, lang: ResolvedLanguage) -> String {
+        guard unnamedTokens > 0 else { return summary }
+        let count = unnamedTokens.formatted(.number.locale(lang.locale))
+        let note = text(
+            "Antigravity logged \(count) tokens without a model name. They count toward Tokens but are excluded from API value.",
+            zh: "Antigravity 有 \(count) 个 token 未记录模型名，已计入用量，未计入 API 价值。",
+            lang: lang
+        )
+        return summary + "\n" + note
+    }
+
     /// Display-only localization for raw canonical window labels emitted by CLI fetchers.
     /// Keeps `UsageWindow.label` canonical for weekly detection and notification dedup keys.
     static func windowLabel(_ raw: String, lang: ResolvedLanguage? = nil) -> String {

@@ -82,6 +82,8 @@ Analytics are computed strictly offline from your local session logs (`~/.codex/
 
 - **What does Tokens include?**
   Input plus output. Cache reads and writes count once as input. Reasoning already included in output counts once. Hover over the total to see the split, or select **Tokens** to rank models by volume. Unpriced usage, including Antigravity steps with no model name, counts toward tokens and is excluded from the API value estimate.
+- **How do I check what was excluded from API value?**
+  Hover over **API value** to see how many tokens Antigravity logged without a model name. These steps appear in the model breakdown with a dash for their value. A missing price for a named model still triggers a warning.
 - **Why did my historical totals change after upgrading?**
   The app rechecks available Codex and Antigravity logs in the selected period. It counts Codex compactions even when the running counter does not change, and counts a response and its matching counter only once. Older entries whose logs have been removed remain in the index, but missing usage in those files cannot be recovered.
 - **Why is a newly released model shown as "unpriced" (or slightly off)?**  

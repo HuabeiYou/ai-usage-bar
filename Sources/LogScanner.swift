@@ -738,7 +738,8 @@ enum LogScanner {
             var dailyTokens = Array(repeating: 0, count: days)
             var dailyIn = Array(repeating: 0, count: days)
             var dailyCr = Array(repeating: 0, count: days)
-            var dailyUnpriced = Array(repeating: 0, count: days)
+            var dailyMissingPrices = Array(repeating: 0, count: days)
+            var dailyUnnamedTokens = Array(repeating: 0, count: days)
 
             var perModel: [String: ModelAcc] = [:]
             var unpriced: [String: UnpricedAcc] = [:]
@@ -796,7 +797,11 @@ enum LogScanner {
                     u.reqs += 1
                     u.tokens += recIn + nOut
                     unpriced[key] = u
-                    dailyUnpriced[dIdx] += 1
+                    if key == PricingCatalog.unknownAgyModel {
+                        dailyUnnamedTokens[dIdx] += recIn + nOut
+                    } else {
+                        dailyMissingPrices[dIdx] += 1
+                    }
                     return
                 }
                 guard let entry = resolved.entry else { return }
@@ -872,7 +877,8 @@ enum LogScanner {
                     tokens: dailyTokens,
                     inputTokens: dailyIn,
                     cacheReadTokens: dailyCr,
-                    unpricedRequests: dailyUnpriced
+                    missingPriceRequests: dailyMissingPrices,
+                    unnamedTokens: dailyUnnamedTokens
                 ),
                 models: modelsList,
                 unpriced: unpricedList
