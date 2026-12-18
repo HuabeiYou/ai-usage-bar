@@ -336,7 +336,7 @@ enum PricingCatalog {
     static let missRetentionSecs: Double = 7 * 86_400
     static let fetchTimeoutSecs: Double = 5.0
     static let fetchTotalBudgetSecs: Double = 10.0
-    static let userAgent = "ai-usage/1.0"
+    static let userAgent = "ai-usage/" + (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "dev")
     static let defaultIgnoredModels: Set<String> = ["<synthetic>", "codex-auto-review"]
     static let unknownAgyModel = "<unknown-agy-model>"
 
