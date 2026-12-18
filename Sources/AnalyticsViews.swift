@@ -1273,7 +1273,7 @@ struct AnalyticsPane: View {
                     .font(.callout.weight(.medium))
             }
             if store.isCurrentSlowLoading && store.selectedTimeframe != .week {
-                Text(L10n.text("First scan indexes older logs; later opens are instant.", zh: "首次扫描会索引历史日志，之后打开将瞬间加载。", lang: lang))
+                Text(L10n.text("Indexing older logs for the first time can take a while.", zh: "首次为历史日志建立索引可能需要一些时间。", lang: lang))
                     .font(.caption2)
                     .foregroundStyle(.secondary)
             }

@@ -137,20 +137,11 @@ enum UsageDatabase {
     }
 
     private static let initLock = OSAllocatedUnfairLock()
-    private static let warningsLock = OSAllocatedUnfairLock<[String: String]>(initialState: [:])
 
-    static func setScanWarning(tool: String, message: String?) {
-        warningsLock.withLock { map in
-            if let message, !message.isEmpty {
-                map[tool] = message
-            } else {
-                map.removeValue(forKey: tool)
-            }
-        }
-    }
-
-    static func scanWarning(tool: String) -> String? {
-        warningsLock.withLock { $0[tool] }
+    private static func archiveWarning(_ count: Int) -> String? {
+        guard count > 0 else { return nil }
+        let noun = count == 1 ? "log" : "logs"
+        return "\(count) archived \(noun) skipped (install zstd)"
     }
 
     static func fileSourceKey(tool: String, path: String) -> String {
@@ -430,13 +421,13 @@ enum UsageDatabase {
 
     // MARK: - Incremental Scan + SQLite Upsert + Query
 
-    static func streamToolEventsUncached(
+    private static func streamToolEventsUncached(
         tool: String,
         paths: [String],
         cutoffTs: Double,
         parser: UsageFileParser,
         onRow: (CollectedEventRow) -> Void
-    ) {
+    ) -> String? {
         var bestByKey: [String: (path: String, fp: FileFingerprint)] = [:]
         for path in paths {
             guard let fp = statFingerprint(path) else { continue }
@@ -471,12 +462,7 @@ enum UsageDatabase {
                 continue
             }
         }
-        if skippedZst > 0 {
-            let noun = skippedZst == 1 ? "log" : "logs"
-            setScanWarning(tool: tool, message: "\(skippedZst) archived \(noun) skipped (install zstd)")
-        } else {
-            setScanWarning(tool: tool, message: nil)
-        }
+        return archiveWarning(skippedZst)
     }
 
     static func collectToolEvents(
@@ -503,6 +489,7 @@ enum UsageDatabase {
         return rows
     }
 
+    @discardableResult
     static func streamToolEvents(
         tool: String,
         paths: [String],
@@ -512,12 +499,10 @@ enum UsageDatabase {
         config: BackendConfig = .standard,
         parser: @escaping UsageFileParser,
         onRow: (CollectedEventRow) -> Void
-    ) {
-        setScanWarning(tool: tool, message: nil)
+    ) -> String? {
         let noCacheEnv = ProcessInfo.processInfo.environment["AI_USAGE_NO_SCAN_CACHE"]?.lowercased()
         if !useCache || noCacheEnv == "1" || noCacheEnv == "true" || noCacheEnv == "yes" {
-            streamToolEventsUncached(tool: tool, paths: paths, cutoffTs: cutoffTs, parser: parser, onRow: onRow)
-            return
+            return streamToolEventsUncached(tool: tool, paths: paths, cutoffTs: cutoffTs, parser: parser, onRow: onRow)
         }
 
         try? FileManager.default.createDirectory(atPath: config.dataDir, withIntermediateDirectories: true)
@@ -538,8 +523,7 @@ enum UsageDatabase {
         }
 
         guard let db = try? openDB(config: config) else {
-            streamToolEventsUncached(tool: tool, paths: paths, cutoffTs: cutoffTs, parser: parser, onRow: onRow)
-            return
+            return streamToolEventsUncached(tool: tool, paths: paths, cutoffTs: cutoffTs, parser: parser, onRow: onRow)
         }
         defer { sqlite3_close(db) }
 
@@ -870,11 +854,6 @@ enum UsageDatabase {
                 }
             }
 
-            if skippedZst > 0 {
-                let noun = skippedZst == 1 ? "log" : "logs"
-                setScanWarning(tool: tool, message: "\(skippedZst) archived \(noun) skipped (install zstd)")
-            }
-
             let orderClause = (tool == "agy") ? "ORDER BY e.file_id, e.rowid" : ""
             let needsSourceKey = !liveCoverage.isEmpty
             let qSQL = needsSourceKey
@@ -931,8 +910,9 @@ enum UsageDatabase {
             for row in liveRows {
                 onRow(row)
             }
+            return archiveWarning(skippedZst)
         } catch {
-            streamToolEventsUncached(tool: tool, paths: paths, cutoffTs: cutoffTs, parser: parser, onRow: onRow)
+            return streamToolEventsUncached(tool: tool, paths: paths, cutoffTs: cutoffTs, parser: parser, onRow: onRow)
         }
     }
 }

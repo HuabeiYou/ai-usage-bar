@@ -80,6 +80,8 @@ Analytics are computed strictly offline from your local session logs (`~/.codex/
 
 ## FAQ
 
+- **How fresh is Analytics when I open it?**
+  The 7-day view shares the local log scan with Usage. It can show the results while quota requests are still running. When you open a report that's at least five minutes old, it refreshes in the background. Press **⌘R** in Analytics to rescan the selected period right away.
 - **What does Tokens include?**
   Input plus output. Cache reads and writes count once as input. Reasoning already included in output counts once. Hover over the total to see the split, or select **Tokens** to rank models by volume. Unpriced usage, including Antigravity steps with no model name, counts toward tokens and is excluded from the API value estimate.
 - **How do I check what was excluded from API value?**

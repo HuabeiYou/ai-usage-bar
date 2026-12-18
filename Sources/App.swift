@@ -144,8 +144,8 @@ final class StatusItemController: NSObject, NSPopoverDelegate {
         }
     }
 
-    func invalidateAnalyticsIfNeeded() {
-        reportStore.invalidateAndReloadIfNeeded(isAnalyticsVisible: nav.screen == .analytics)
+    func invalidateAnalyticsIfNeeded(repriced: AnalyticsReport? = nil) {
+        reportStore.invalidateAndReloadIfNeeded(isAnalyticsVisible: nav.screen == .analytics, repriced: repriced)
     }
 
     func showPopover() {
@@ -510,8 +510,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         reportStore.isUsageRefreshing = { [weak store] in
             store?.isRefreshing ?? false
         }
-        store.onCatalogUpdated = { [weak controller] in
-            controller?.invalidateAnalyticsIfNeeded()
+        store.onCatalogUpdated = { [weak controller] repriced in
+            controller?.invalidateAnalyticsIfNeeded(repriced: repriced)
+        }
+        store.onWeeklyScan = { [weak reportStore] scan in
+            reportStore?.prefetchWeek(scan)
         }
         store.onReportUpdated = { [weak self] previous, current in
             guard let self else { return }

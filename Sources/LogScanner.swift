@@ -43,21 +43,20 @@ private func streamLines(fromFd fd: Int32, onLine: (UnsafeBufferPointer<UInt8>) 
         }
         if n == 0 { break }
 
-        var lineStart = 0
-        for i in 0..<n {
-            if readBuf[i] == 0x0A { // '\n'
+        readBuf.withUnsafeBufferPointer { buf in
+            let base = buf.baseAddress!
+            var lineStart = 0
+            // libc searches large transcript lines without a Swift loop per byte.
+            while lineStart < n,
+                  let newline = memchr(base.advanced(by: lineStart), 0x0A, n - lineStart) {
+                let i = base.distance(to: newline.assumingMemoryBound(to: UInt8.self))
                 if pending.isEmpty {
                     let count = i - lineStart
                     if count > 0 {
-                        readBuf.withUnsafeBufferPointer { buf in
-                            let slice = UnsafeBufferPointer(start: buf.baseAddress!.advanced(by: lineStart), count: count)
-                            onLine(slice)
-                        }
+                        onLine(UnsafeBufferPointer(start: base.advanced(by: lineStart), count: count))
                     }
                 } else {
-                    if i > lineStart {
-                        pending.append(contentsOf: readBuf[lineStart..<i])
-                    }
+                    pending.append(contentsOf: UnsafeBufferPointer(start: base.advanced(by: lineStart), count: i - lineStart))
                     pending.withUnsafeBufferPointer { onLine($0) }
                     if pending.capacity > 262_144 {
                         pending = []
@@ -68,9 +67,9 @@ private func streamLines(fromFd fd: Int32, onLine: (UnsafeBufferPointer<UInt8>) 
                 }
                 lineStart = i + 1
             }
-        }
-        if lineStart < n {
-            pending.append(contentsOf: readBuf[lineStart..<n])
+            if lineStart < n {
+                pending.append(contentsOf: UnsafeBufferPointer(start: base.advanced(by: lineStart), count: n - lineStart))
+            }
         }
     }
 
@@ -536,7 +535,7 @@ enum LogScanner {
         retentionDays: Int? = nil,
         config: BackendConfig = .standard,
         onEvent: (UsageEventRecord) -> Void
-    ) -> Bool {
+    ) -> (available: Bool, warning: String?) {
         let fm = FileManager.default
         let dbExists = fm.fileExists(atPath: config.scanDBPath)
 
@@ -548,9 +547,9 @@ enum LogScanner {
             for root in roots {
                 paths.append(contentsOf: findFilesRecursively(under: root, extensions: [".jsonl", ".jsonl.zst"]))
             }
-            if paths.isEmpty && !dbExists { return false }
+            if paths.isEmpty && !dbExists { return (false, nil) }
             let disableZstd = config.disableZstd
-            UsageDatabase.streamToolEvents(
+            let warning = UsageDatabase.streamToolEvents(
                 tool: "codex",
                 paths: paths,
                 cutoffTs: cutoffTs,
@@ -564,14 +563,14 @@ enum LogScanner {
                     inp: r.inp, cr: r.cr, cw: r.cw, cw5m: r.cw5m, cw1h: r.cw1h, out: r.out
                 ))
             }
-            return true
+            return (true, warning)
 
         case .claude:
             let root = RuntimeEnvironment.claudeProjectsDir(config: config)
             let paths = findFilesRecursively(under: root, extensions: [".jsonl"])
-            if paths.isEmpty && !dbExists { return false }
+            if paths.isEmpty && !dbExists { return (false, nil) }
             var deduped: [String: UsageEventRecord] = [:]
-            UsageDatabase.streamToolEvents(
+            let warning = UsageDatabase.streamToolEvents(
                 tool: "claude",
                 paths: paths,
                 cutoffTs: cutoffTs,
@@ -599,14 +598,14 @@ enum LogScanner {
             for rec in deduped.values {
                 onEvent(rec)
             }
-            return true
+            return (true, warning)
 
         case .agy:
             let paths = findAgyTranscriptFiles(config: config)
-            if paths.isEmpty && !dbExists { return false }
+            if paths.isEmpty && !dbExists { return (false, nil) }
             var seen = Set<String>()
             var unnamed: [String: UsageEventRecord] = [:]
-            UsageDatabase.streamToolEvents(
+            let warning = UsageDatabase.streamToolEvents(
                 tool: "agy",
                 paths: paths,
                 cutoffTs: cutoffTs,
@@ -630,47 +629,24 @@ enum LogScanner {
                 onEvent(rec)
             }
             for (key, rec) in unnamed where !seen.contains(key) { onEvent(rec) }
-            return true
+            return (true, warning)
         }
     }
 
-    static func scanClaudeEvents(
-        cutoffTs: Double,
-        useCache: Bool = true,
-        retentionDays: Int? = nil,
-        config: BackendConfig = .standard
-    ) -> [UsageEventRecord]? {
-        var events: [UsageEventRecord] = []
-        let ok = streamDedupedToolEvents(tool: .claude, cutoffTs: cutoffTs, useCache: useCache, retentionDays: retentionDays, config: config) {
-            events.append($0)
-        }
-        return ok ? events : nil
+    struct ToolScan: Sendable {
+        let records: [UsageEventRecord]?
+        let warning: String?
     }
 
-    static func scanCodexEvents(
-        cutoffTs: Double,
-        useCache: Bool = true,
-        retentionDays: Int? = nil,
-        config: BackendConfig = .standard
-    ) -> [UsageEventRecord]? {
+    static func scanTool(
+        _ tool: UsageTool, cutoffTs: Double, useCache: Bool = true,
+        retentionDays: Int? = nil, config: BackendConfig = .standard
+    ) -> ToolScan {
         var events: [UsageEventRecord] = []
-        let ok = streamDedupedToolEvents(tool: .codex, cutoffTs: cutoffTs, useCache: useCache, retentionDays: retentionDays, config: config) {
-            events.append($0)
-        }
-        return ok ? events : nil
-    }
-
-    static func scanAgyEvents(
-        cutoffTs: Double,
-        useCache: Bool = true,
-        retentionDays: Int? = nil,
-        config: BackendConfig = .standard
-    ) -> [UsageEventRecord]? {
-        var events: [UsageEventRecord] = []
-        let ok = streamDedupedToolEvents(tool: .agy, cutoffTs: cutoffTs, useCache: useCache, retentionDays: retentionDays, config: config) {
-            events.append($0)
-        }
-        return ok ? events : nil
+        let status = streamDedupedToolEvents(
+            tool: tool, cutoffTs: cutoffTs, useCache: useCache, retentionDays: retentionDays, config: config
+        ) { events.append($0) }
+        return ToolScan(records: status.available ? events : nil, warning: status.warning)
     }
 
     static func toolIsInstalled(_ tool: UsageTool, config: BackendConfig = .standard) -> Bool {
@@ -700,11 +676,23 @@ enum LogScanner {
         now: Date = Date(),
         config: BackendConfig = .standard
     ) -> AnalyticsReport {
+        summarizeAnalytics(
+            days: days, now: now, config: config, useCache: useCache,
+            userCfg: PricingCatalog.loadUserPrices(config: config),
+            cache: PricingCatalog.loadCatalogCache(config: config)
+        )
+    }
+
+    // The usage refresh already has deduplicated weekly records. Fold them into
+    // the same report as a direct scan without touching the logs a second time.
+    static func summarizeAnalytics(
+        days: Int, now: Date, config: BackendConfig, useCache: Bool = true,
+        userCfg: UserPricingConfig, cache: CatalogCache,
+        scans: [UsageTool: ToolScan]? = nil
+    ) -> AnalyticsReport {
         let (startDt, dates, bounds) = PricingCatalog.dayBounds(days: days, now: now)
         let cutoffTs = startDt.timeIntervalSince1970
 
-        let userCfg = PricingCatalog.loadUserPrices(config: config)
-        let cache = PricingCatalog.loadCatalogCache(config: config)
         let catalog = PricingCatalog.buildEffectiveCatalog(cache: cache, userCfg: userCfg)
         let retentionDays = userCfg.historyRetentionDays
 
@@ -751,13 +739,7 @@ enum LogScanner {
             var resolveCache: [String: PricingCatalog.ResolvedModel] = [:]
             var localEarliest: Double? = nil
 
-            streamDedupedToolEvents(
-                tool: tool,
-                cutoffTs: cutoffTs,
-                useCache: useCache,
-                retentionDays: retentionDays,
-                config: config
-            ) { ev in
+            func accumulate(_ ev: UsageEventRecord) {
                 if localEarliest == nil || ev.ts < localEarliest! {
                     localEarliest = ev.ts
                 }
@@ -827,10 +809,19 @@ enum LogScanner {
                 perModel[key] = acc
             }
 
+            let scanErr: String?
+            if let scans {
+                scans[tool]?.records?.forEach(accumulate)
+                scanErr = scans[tool]?.warning
+            } else {
+                scanErr = streamDedupedToolEvents(
+                    tool: tool, cutoffTs: cutoffTs, useCache: useCache,
+                    retentionDays: retentionDays, config: config, onEvent: accumulate
+                ).warning
+            }
             if let localEarliest {
                 scannedEarliest[tool] = localEarliest
             }
-            let scanErr = UsageDatabase.scanWarning(tool: tool.rawValue)
 
             var modelsList: [ModelCost] = []
             for (model, stats) in perModel.sorted(by: { $0.value.usd > $1.value.usd }) {
