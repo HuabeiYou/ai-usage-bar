@@ -2,16 +2,16 @@
 
 [English](README.md) | **简体中文**
 
-一款轻量、原生的 macOS 菜单栏应用，用于实时跟踪 **Codex**、**Claude Code** 和 **Antigravity** 的订阅剩余额度、每周消耗节奏，以及基于本地会话日志的等效 API 价值统计。
+在 macOS 菜单栏查看 **Codex**、**Claude Code** 和 **Antigravity** 的剩余额度，了解本周额度还能用多久。打开统计页，可以按天、按模型比较 Token 用量、缓存命中率和等效 API 价值。
 
 采用 **100% 纯 Swift 6** 构建（支持 macOS 14+，无 Xcode 工程、无 SwiftPM 第三方依赖、无 Python 依赖，常驻内存约 28 MB）。
 
 <p align="center">
-  <img src="screenshots/hero.png" alt="AI Usage 菜单栏弹窗展示：额度面板与 7 天统计报表" width="880" />
+  <img src="screenshots/hero.zh-CN.png" alt="AI Usage 的剩余额度面板、近 7 天 Token 用量柱状图和各模型明细" width="880" />
 </p>
 
 > [!IMPORTANT]
-> **纯本地运行 · 100% 合规零封号风险：** 不同于提取 OAuth Token、浏览器 Cookie 或钥匙串凭证去调非公开接口的同类工具，**AI Usage 绝不触碰任何凭证**，只调用官方自带的 `codex`、`claude`、`agy` 命令并读取本地已有日志。绝不上传任何个人数据，索引后的历史记录默认永久保存在未加密的本地 SQLite 文件中，随时可自由复用。（[查看详情 ↓](#隐私与条款安全tos-safe)）
+> **会话日志留在你的 Mac 上。** AI Usage 通过官方的 `codex`、`claude` 和 `agy` 命令查询额度，在本机计算用量，并将索引保存在未加密的 SQLite 文件中。[了解数据来源](#隐私与数据来源)
 
 ## 功能亮点
 
@@ -48,7 +48,7 @@ open "$HOME/Applications/AI Usage.app"
 
 ### 方式二：下载预编译 Universal Binary 压缩包
 
-1. 从 [GitHub Releases](https://github.com/HuabeiYou/ai-usage-bar/releases) 下载 `AI-Usage-v1.0-macos-universal.zip`。
+1. 下载 [AI-Usage-v1.1-macos-universal.zip](https://github.com/HuabeiYou/ai-usage-bar/releases/download/v1.1/AI-Usage-v1.1-macos-universal.zip)，核对 [SHA-256 校验值](https://github.com/HuabeiYou/ai-usage-bar/releases/download/v1.1/AI-Usage-v1.1-macos-universal.zip.sha256)。
 2. 解压并将 **AI Usage.app** 拖入 `/Applications`。
 3. 由于本免费开源版本使用 ad-hoc 本地签名（未购买 $99/年 Apple Developer ID 公证），首次打开前需移除 macOS 的下载隔离属性：
 
@@ -66,9 +66,9 @@ xattr -cr "/Applications/AI Usage.app"
 
 `xattr` 一步的原因同方式二。
 
-## 隐私与条款安全（TOS Safe）
+## 隐私与数据来源
 
-不同于部分会提取 OAuth Token、浏览器 Cookie 或钥匙串凭证去调用非公开接口的同类工具（存在违约或封号风险），**AI Usage 绝不触碰任何凭证**，只调用你自己本来就能在终端运行的官方 CLI 命令：
+登录由各家的官方 CLI 处理。AI Usage 通过以下命令查询额度，无需提取 OAuth Token、浏览器 Cookie 或钥匙串凭证。
 
 - `codex app-server`（`account/rateLimits/read`）
 - `claude auth status` 与 `claude -p /usage`

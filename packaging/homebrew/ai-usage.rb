@@ -1,6 +1,6 @@
 cask "ai-usage" do
-  version "1.0"
-  sha256 "39c9e315b6a0868a727b63a6579b64625a3928bb54993b4d0a5219315d6811c3"
+  version "1.1"
+  sha256 "8789eb4334b793745cece149b90fc686e2f809029938c4ff303ccd5c4941bbe9"
 
   url "https://github.com/HuabeiYou/ai-usage-bar/releases/download/v#{version}/AI-Usage-v#{version}-macos-universal.zip"
   name "AI Usage"
